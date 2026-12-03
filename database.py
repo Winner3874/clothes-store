@@ -1,6 +1,12 @@
 
 import sqlite3
+from difflib import SequenceMatcher
 from pathlib import Path
+
+try:
+    from pypinyin import lazy_pinyin
+except ImportError:
+    lazy_pinyin = None
 
 # 資料庫檔案放在目前專案的根目錄
 DB_PATH = Path(__file__).resolve().parent / "store.db"
@@ -76,8 +82,6 @@ def init_db():
                 name TEXT NOT NULL,
                 price INTEGER NOT NULL CHECK (price >= 0),
                 description TEXT NOT NULL DEFAULT '',
-                image TEXT NOT NULL DEFAULT '',
-                image_url TEXT NOT NULL DEFAULT '',
                 categories TEXT NOT NULL DEFAULT '',
                 photos TEXT NOT NULL DEFAULT '',
                 category TEXT NOT NULL DEFAULT '其他',
@@ -102,7 +106,6 @@ def init_db():
 
         product_columns = {row["name"] for row in conn.execute("PRAGMA table_info(products)")}
         for column, definition in {
-            "image_url": "TEXT NOT NULL DEFAULT ''",
             "categories": "TEXT NOT NULL DEFAULT ''",
             "photos": "TEXT NOT NULL DEFAULT ''",
             "rating": "REAL DEFAULT 5 CHECK (rating IS NULL OR (rating >= 0 AND rating <= 5))",
@@ -151,6 +154,7 @@ def init_db():
                 username TEXT NOT NULL UNIQUE COLLATE NOCASE,
                 email TEXT UNIQUE COLLATE NOCASE,
                 password_hash TEXT NOT NULL,
+                role TEXT NOT NULL DEFAULT 'customer',
                 created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
             )
         """)
@@ -166,6 +170,7 @@ def init_db():
                     username TEXT NOT NULL UNIQUE COLLATE NOCASE,
                     email TEXT UNIQUE COLLATE NOCASE,
                     password_hash TEXT NOT NULL,
+                    role TEXT NOT NULL DEFAULT 'customer',
                     created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
                 )
             """)
@@ -183,11 +188,29 @@ def init_db():
             conn.execute("DROP TABLE users")
             conn.execute("ALTER TABLE users_new RENAME TO users")
             conn.execute("PRAGMA foreign_keys = ON")
+        user_columns = {row["name"] for row in conn.execute("PRAGMA table_info(users)")}
+        if "avatar_url" not in user_columns:
+            conn.execute("ALTER TABLE users ADD COLUMN avatar_url TEXT NOT NULL DEFAULT ''")
 
         user_columns = {row["name"] for row in conn.execute("PRAGMA table_info(users)")}
+        if "role" not in user_columns:
+            conn.execute("ALTER TABLE users ADD COLUMN role TEXT NOT NULL DEFAULT 'customer'")
         if "google_sub" not in user_columns:
             conn.execute("ALTER TABLE users ADD COLUMN google_sub TEXT")
         conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS users_google_sub_unique ON users(google_sub) WHERE google_sub IS NOT NULL")
+
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS admin_audit_logs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                actor_id INTEGER,
+                action TEXT NOT NULL,
+                target_type TEXT NOT NULL,
+                target_id INTEGER,
+                details TEXT NOT NULL DEFAULT '',
+                created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                FOREIGN KEY (actor_id) REFERENCES users(id) ON DELETE SET NULL
+            )
+        """)
 
         conn.execute("""
             CREATE TABLE IF NOT EXISTS favorites (
@@ -230,6 +253,7 @@ def init_db():
         }.items():
             if column not in order_columns:
                 conn.execute(f"ALTER TABLE orders ADD COLUMN {column} {definition}")
+        conn.execute("UPDATE orders SET status = 'delivered' WHERE status = 'completed'")
 
         # 訂單商品明細
         conn.execute("""
@@ -263,9 +287,9 @@ def init_db():
         if count == 0:
             conn.executemany("""
                 INSERT INTO products
-                    (name, price, description, image, category, stock)
-                VALUES (?, ?, ?, ?, ?, ?)
-            """, [(*product, 20) for product in INITIAL_PRODUCTS])
+                    (name, price, description, category, stock)
+                VALUES (?, ?, ?, ?, ?)
+            """, [(product[0], product[1], product[2], product[4], 20) for product in INITIAL_PRODUCTS])
 
         migrated = conn.execute(
             "SELECT 1 FROM schema_migrations WHERE version = 'product-categories-v1'"
@@ -285,11 +309,13 @@ def init_db():
             "SELECT 1 FROM schema_migrations WHERE version = 'product-images-v1'"
         ).fetchone()
         if not migrated_images:
-            for product in conn.execute("SELECT id, image_url FROM products WHERE image_url <> ''").fetchall():
-                conn.execute(
-                    "INSERT INTO product_images (product_id, image_url, sort_order) VALUES (?, ?, 0)",
-                    (product["id"], product["image_url"]),
-                )
+            current_columns = {row["name"] for row in conn.execute("PRAGMA table_info(products)")}
+            if "image_url" in current_columns:
+                for product in conn.execute("SELECT id, image_url FROM products WHERE image_url <> ''").fetchall():
+                    conn.execute(
+                        "INSERT INTO product_images (product_id, image_url, sort_order) VALUES (?, ?, 0)",
+                        (product["id"], product["image_url"]),
+                    )
             conn.execute(
                 "INSERT INTO schema_migrations (version) VALUES ('product-images-v1')"
             )
@@ -298,7 +324,9 @@ def init_db():
             "SELECT 1 FROM schema_migrations WHERE version = 'product-csv-fields-v1'"
         ).fetchone()
         if not migrated_csv:
-            for product in conn.execute("SELECT id, category, image_url FROM products").fetchall():
+            current_columns = {row["name"] for row in conn.execute("PRAGMA table_info(products)")}
+            legacy_image_column = ", image_url" if "image_url" in current_columns else ""
+            for product in conn.execute(f"SELECT id, category{legacy_image_column} FROM products").fetchall():
                 category_rows = conn.execute(
                     "SELECT category FROM product_categories WHERE product_id = ? ORDER BY category",
                     (product["id"],),
@@ -314,7 +342,7 @@ def init_db():
                 for row in image_rows:
                     value = row["image_url"]
                     photos.append(Path(value).name if value.startswith("/static/uploads/products/") else value)
-                if not photos and product["image_url"]:
+                if not photos and "image_url" in current_columns and product["image_url"]:
                     value = product["image_url"]
                     photos = [Path(value).name if value.startswith("/static/uploads/products/") else value]
                 conn.execute(
@@ -324,6 +352,32 @@ def init_db():
             conn.execute(
                 "INSERT INTO schema_migrations (version) VALUES ('product-csv-fields-v1')"
             )
+
+        # Keep photos as the only product-level image field. Merge old values first.
+        product_columns = {row["name"] for row in conn.execute("PRAGMA table_info(products)")}
+        if "image_url" in product_columns:
+            for product in conn.execute("SELECT id, photos, image_url FROM products").fetchall():
+                photos = _split_csv(product["photos"])
+                if product["image_url"]:
+                    value = product["image_url"]
+                    value = Path(value).name if value.startswith("/static/uploads/products/") else value
+                    if value not in photos:
+                        photos.insert(0, value)
+                rows = conn.execute(
+                    "SELECT image_url FROM product_images WHERE product_id = ? ORDER BY sort_order, id",
+                    (product["id"],),
+                ).fetchall()
+                for row in rows:
+                    value = row["image_url"]
+                    value = Path(value).name if value.startswith("/static/uploads/products/") else value
+                    if value not in photos:
+                        photos.append(value)
+                conn.execute("UPDATE products SET photos = ? WHERE id = ?", (",".join(photos), product["id"]))
+        product_columns = {row["name"] for row in conn.execute("PRAGMA table_info(products)")}
+        for legacy_column in ("image_url", "image"):
+            if legacy_column in product_columns:
+                conn.execute(f"ALTER TABLE products DROP COLUMN {legacy_column}")
+                product_columns.remove(legacy_column)
 
 
 def _split_csv(value):
@@ -360,9 +414,6 @@ def _attach_product_images(conn, product):
     ).fetchall()
     if not stored_names:
         stored_names = [row["image_url"] for row in table_rows]
-    if not stored_names and product.get("image_url"):
-        stored_names = [product["image_url"]]
-
     images = []
     for name in stored_names:
         image_url = _resolve_product_image(name)
@@ -374,7 +425,6 @@ def _attach_product_images(conn, product):
         if resolved:
             record_by_url[resolved] = row["id"]
     product["images"] = images
-    product["image_url"] = images[0] if images else ""
     product["image_records"] = [
         {"id": record_by_url.get(url), "image_url": url} for url in images
     ]
@@ -387,22 +437,49 @@ def _attach_product_images(conn, product):
 def get_all_products(search="", category=""):
     with get_connection() as conn:
         rows = conn.execute("""
-            SELECT id, name, price, description AS desc, image AS img, image_url,
+            SELECT id, name, price, description AS desc,
                    categories, photos, category AS legacy_category, stock, rating, colors, sizes
             FROM products
-            WHERE (? = '' OR name LIKE ? OR description LIKE ?)
             ORDER BY id
-        """, (search, f"%{search}%", f"%{search}%")).fetchall()
+        """).fetchall()
         products = [_attach_product_images(conn, dict(row)) for row in rows]
         if category:
             products = [product for product in products if category in product["category_list"]]
+        query = "".join(search.casefold().split())
+        if query:
+            query_pronunciation = "".join(lazy_pinyin(query)) if lazy_pinyin else ""
+
+            def closest_window(needle, text):
+                if not needle or not text:
+                    return 0.0
+                width = min(len(text), len(needle) + 1)
+                return max((SequenceMatcher(None, needle, text[i:i + width]).ratio()
+                            for i in range(max(1, len(text) - width + 1))), default=0.0)
+
+            def relevance(product):
+                fields = [product.get("name", ""), product.get("desc", ""), product.get("category", "")]
+                best = 0.0
+                for field in fields:
+                    text = "".join(field.casefold().split())
+                    if query in text:
+                        score = 1.0 if text.startswith(query) else 0.9
+                    else:
+                        score = closest_window(query, text)
+                    if query_pronunciation and lazy_pinyin:
+                        field_pronunciation = "".join(lazy_pinyin(text))
+                        score = max(score, closest_window(query_pronunciation, field_pronunciation))
+                    best = max(best, score)
+                return best
+            scored = [(relevance(product), product) for product in products]
+            products = [product for score, product in sorted(scored, key=lambda item: item[0], reverse=True)
+                        if score >= 0.45]
         return products
 
 
 def get_product_by_id(product_id):
     with get_connection() as conn:
         row = conn.execute("""
-            SELECT id, name, price, description AS desc, image AS img, image_url,
+            SELECT id, name, price, description AS desc,
                    categories, photos, category AS legacy_category, stock, rating, colors, sizes
             FROM products WHERE id = ?
         """, (product_id,)).fetchone()
@@ -417,10 +494,11 @@ def get_product_categories():
 
 
 def create_user(name, username, email, password_hash):
+    normalized_email = email.strip().lower() or None if isinstance(email, str) else None
     with get_connection() as conn:
         cursor = conn.execute(
             "INSERT INTO users (name, username, email, password_hash) VALUES (?, ?, ?, ?)",
-            (name.strip(), username.strip(), email.strip().lower() or None, password_hash),
+            (name.strip(), username.strip(), normalized_email, password_hash),
         )
         return cursor.lastrowid
 
@@ -428,7 +506,7 @@ def create_user(name, username, email, password_hash):
 def get_user_by_username(username):
     with get_connection() as conn:
         row = conn.execute(
-            "SELECT id, name, username, email, password_hash FROM users WHERE username = ? COLLATE NOCASE",
+            "SELECT id, name, username, email, password_hash, role FROM users WHERE username = ? COLLATE NOCASE",
             (username.strip(),),
         ).fetchone()
         return dict(row) if row else None
@@ -436,18 +514,36 @@ def get_user_by_username(username):
 
 def get_user_by_google_sub(google_sub):
     with get_connection() as conn:
-        row = conn.execute("SELECT id, name, username, email FROM users WHERE google_sub = ?", (google_sub,)).fetchone()
+        row = conn.execute("SELECT id, name, username, email, role FROM users WHERE google_sub = ?", (google_sub,)).fetchone()
         return dict(row) if row else None
+
+
+def get_user_by_email(email):
+    with get_connection() as conn:
+        row = conn.execute(
+            "SELECT id, name, username, email, role FROM users WHERE email = ? COLLATE NOCASE",
+            (email.strip().lower(),),
+        ).fetchone()
+        return dict(row) if row else None
+
+
+def create_google_user(name, username, email, google_sub, password_hash):
+    with get_connection() as conn:
+        cursor = conn.execute(
+            "INSERT INTO users (name, username, email, password_hash, google_sub) VALUES (?, ?, ?, ?, ?)",
+            (name.strip(), username.strip(), email.strip().lower(), password_hash, google_sub),
+        )
+        return cursor.lastrowid
 
 
 def create_or_link_google_user(name, email, google_sub, password_hash):
     """Find an existing Google member, link a verified email, or create a member."""
     email = email.strip().lower()
     with get_connection() as conn:
-        row = conn.execute("SELECT id, name, username, email FROM users WHERE google_sub = ?", (google_sub,)).fetchone()
+        row = conn.execute("SELECT id, name, username, email, role FROM users WHERE google_sub = ?", (google_sub,)).fetchone()
         if row:
             return dict(row)
-        row = conn.execute("SELECT id, name, username, email FROM users WHERE email = ? COLLATE NOCASE", (email,)).fetchone()
+        row = conn.execute("SELECT id, name, username, email, role FROM users WHERE email = ? COLLATE NOCASE", (email,)).fetchone()
         if row:
             conn.execute("UPDATE users SET google_sub = ? WHERE id = ?", (google_sub, row["id"]))
             return dict(row)
@@ -460,16 +556,29 @@ def create_or_link_google_user(name, email, google_sub, password_hash):
             "INSERT INTO users (name, username, email, password_hash, google_sub) VALUES (?, ?, ?, ?, ?)",
             (name.strip()[:80] or username, username, email, password_hash, google_sub),
         )
-        row = conn.execute("SELECT id, name, username, email FROM users WHERE id = ?", (cursor.lastrowid,)).fetchone()
+        row = conn.execute("SELECT id, name, username, email, role FROM users WHERE id = ?", (cursor.lastrowid,)).fetchone()
         return dict(row)
 
 
 def get_user_by_id(user_id):
     with get_connection() as conn:
         row = conn.execute(
-            "SELECT id, name, username, email FROM users WHERE id = ?", (user_id,)
+            "SELECT id, name, username, email, role, avatar_url FROM users WHERE id = ?", (user_id,)
         ).fetchone()
         return dict(row) if row else None
+
+
+def update_user_avatar(user_id, avatar_url):
+    with get_connection() as conn:
+        conn.execute("UPDATE users SET avatar_url = ? WHERE id = ?", (avatar_url, user_id))
+
+
+def set_user_role(user_id, role):
+    if role not in ("customer", "admin"):
+        raise ValueError("unsupported user role")
+    with get_connection() as conn:
+        cursor = conn.execute("UPDATE users SET role = ? WHERE id = ?", (role, user_id))
+        return cursor.rowcount == 1
 
 
 def username_exists(username):
@@ -537,7 +646,64 @@ def get_orders_by_user(user_id):
         return orders
 
 
-def add_product(name, price, description="", image="", *, image_url="", photos="", category="", categories=None, stock=20, rating=5, colors="Black,White", sizes="S,M,L"):
+def get_admin_orders(status=""):
+    with get_connection() as conn:
+        query = """
+            SELECT o.id, o.total, o.status, o.created_at, o.payment_method,
+                   u.name AS customer_name, u.username AS customer_username, u.email AS customer_email
+            FROM orders o LEFT JOIN users u ON u.id = o.user_id
+        """
+        params = ()
+        if status:
+            query += " WHERE o.status = ?"
+            params = (status,)
+        query += " ORDER BY o.id DESC"
+        orders = [dict(row) for row in conn.execute(query, params).fetchall()]
+        for order in orders:
+            rows = conn.execute("""
+                SELECT product_name, quantity, unit_price, selected_options
+                FROM order_items WHERE order_id = ? ORDER BY id
+            """, (order["id"],)).fetchall()
+            order["items"] = [dict(row) for row in rows]
+        return orders
+
+
+def update_admin_order_status(order_id, status):
+    allowed = {"pending", "paid", "shipped", "delivered", "cancelled"}
+    if status not in allowed:
+        raise ValueError("unsupported order status")
+    with get_connection() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        order = conn.execute("SELECT status FROM orders WHERE id = ?", (order_id,)).fetchone()
+        if order is None:
+            return None
+        old_status = order["status"]
+        if old_status == status:
+            return old_status
+        conn.execute("UPDATE orders SET status = ? WHERE id = ?", (status, order_id))
+        return old_status
+
+
+def log_admin_action(actor_id, action, target_type, target_id=None, details=""):
+    with get_connection() as conn:
+        conn.execute(
+            "INSERT INTO admin_audit_logs (actor_id, action, target_type, target_id, details) VALUES (?, ?, ?, ?, ?)",
+            (actor_id, action, target_type, target_id, details[:500]),
+        )
+
+
+def get_admin_audit_logs(limit=100):
+    with get_connection() as conn:
+        rows = conn.execute("""
+            SELECT l.id, l.action, l.target_type, l.target_id, l.details, l.created_at,
+                   u.name AS actor_name, u.username AS actor_username
+            FROM admin_audit_logs l LEFT JOIN users u ON u.id = l.actor_id
+            ORDER BY l.id DESC LIMIT ?
+        """, (max(1, min(int(limit), 500)),)).fetchall()
+        return [dict(row) for row in rows]
+
+
+def add_product(name, price, description="", *, photos="", category="", categories=None, stock=20, rating=5, colors="Black,White", sizes="S,M,L"):
     """新增商品，回傳新商品的 ID。"""
     if not isinstance(name, str) or not name.strip():
         raise ValueError("name is required")
@@ -554,20 +720,18 @@ def add_product(name, price, description="", image="", *, image_url="", photos="
         category_values = list(dict.fromkeys(value.strip() for value in category_source if isinstance(value, str) and value.strip()))
     else:
         raise ValueError("categories must be a string or a list of strings")
-    if not all(isinstance(value, str) for value in (description, image, image_url, photos, colors, sizes)):
+    if not all(isinstance(value, str) for value in (description, photos, colors, sizes)):
         raise ValueError("product text fields must be strings")
 
     category_text = ",".join(category_values)
     photo_values = _split_csv(photos)
-    if image_url and not photo_values:
-        photo_values = [image_url]
     photos_text = ",".join(photo_values)
     with get_connection() as conn:
         cursor = conn.execute("""
             INSERT INTO products
-                (name, price, description, image, image_url, categories, photos, category, stock, rating, colors, sizes)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        """, (name.strip(), price, description, image, image_url, category_text, photos_text, category_text, stock, rating, colors, sizes))
+                (name, price, description, categories, photos, category, stock, rating, colors, sizes)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """, (name.strip(), price, description, category_text, photos_text, category_text, stock, rating, colors, sizes))
         product_id = cursor.lastrowid
         conn.executemany(
             "INSERT INTO product_categories (product_id, category) VALUES (?, ?)",
@@ -617,9 +781,6 @@ def update_product(product_id, **fields):
         for order, photo in enumerate(photo_values):
             normalized = photo if photo.startswith(("http://", "https://", "/")) else "/static/uploads/products/" + Path(photo).name
             conn.execute("INSERT INTO product_images (product_id, image_url, sort_order) VALUES (?, ?, ?)", (product_id, normalized, order))
-        first_photo = photo_values[0] if photo_values else ""
-        image_url = first_photo if first_photo.startswith(("http://", "https://", "/")) else "/static/uploads/products/" + Path(first_photo).name if first_photo else ""
-        conn.execute("UPDATE products SET image_url = ? WHERE id = ?", (image_url, product_id))
         return True
 
 
@@ -633,19 +794,10 @@ def add_product_image(product_id, image_url):
     with get_connection() as conn:
         if conn.execute("SELECT 1 FROM products WHERE id = ?", (product_id,)).fetchone() is None:
             return None
-        product = conn.execute(
-            "SELECT image_url FROM products WHERE id = ?", (product_id,)
-        ).fetchone()
         order = conn.execute(
             "SELECT COALESCE(MAX(sort_order), -1) + 1 FROM product_images WHERE product_id = ?",
             (product_id,),
         ).fetchone()[0]
-        if order == 0 and product["image_url"] and product["image_url"] != image_url:
-            conn.execute(
-                "INSERT INTO product_images (product_id, image_url, sort_order) VALUES (?, ?, 0)",
-                (product_id, product["image_url"]),
-            )
-            order = 1
         cursor = conn.execute(
             "INSERT INTO product_images (product_id, image_url, sort_order) VALUES (?, ?, ?)",
             (product_id, image_url, order),
@@ -655,11 +807,9 @@ def add_product_image(product_id, image_url):
         photo_values = _split_csv(existing)
         if filename not in photo_values:
             photo_values.append(filename)
-        first_photo = photo_values[0] if photo_values else ""
-        first_url = first_photo if first_photo.startswith(("http://", "https://", "/")) else _resolve_product_image(first_photo)
         conn.execute(
-            "UPDATE products SET photos = ?, image_url = ? WHERE id = ?",
-            (",".join(photo_values), first_url, product_id),
+            "UPDATE products SET photos = ? WHERE id = ?",
+            (",".join(photo_values), product_id),
         )
         return cursor.lastrowid
 
@@ -673,20 +823,12 @@ def delete_product_image(image_id, product_id):
         if row is None:
             return None
         conn.execute("DELETE FROM product_images WHERE id = ?", (image_id,))
-        first = conn.execute(
-            "SELECT image_url FROM product_images WHERE product_id = ? ORDER BY sort_order, id LIMIT 1",
-            (product_id,),
-        ).fetchone()
         product = conn.execute("SELECT photos FROM products WHERE id = ?", (product_id,)).fetchone()
         removed_name = Path(row["image_url"]).name if row["image_url"].startswith("/static/uploads/products/") else row["image_url"]
         remaining = [value for value in _split_csv(product["photos"]) if value != removed_name]
-        first_url = first["image_url"] if first else (
-            remaining[0] if remaining and remaining[0].startswith(("http://", "https://", "/"))
-            else _resolve_product_image(remaining[0]) if remaining else ""
-        )
         conn.execute(
-            "UPDATE products SET photos = ?, image_url = ? WHERE id = ?",
-            (",".join(remaining), first_url, product_id),
+            "UPDATE products SET photos = ? WHERE id = ?",
+            (",".join(remaining), product_id),
         )
         return row["image_url"]
 

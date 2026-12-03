@@ -7,13 +7,14 @@ import base64
 import hashlib
 import hmac
 import uuid
+from pathlib import Path
 import urllib.parse
 import urllib.request
 import urllib.error
 from datetime import datetime
 from functools import wraps
 
-from flask import Flask, abort, flash, redirect, render_template, request, send_from_directory, session, url_for
+from flask import Flask, Response, abort, flash, jsonify, redirect, render_template, request, send_from_directory, session, url_for
 from werkzeug.security import check_password_hash, generate_password_hash
 
 from database import (
@@ -26,8 +27,12 @@ from database import (
     create_user,
     get_user_by_username,
     create_or_link_google_user,
+    get_user_by_google_sub,
+    get_user_by_email,
+    create_google_user,
     username_exists,
     update_user_password,
+    update_user_avatar,
     get_user_by_id,
     get_favorite_product_ids,
     get_favorite_products,
@@ -38,7 +43,15 @@ from database import (
     complete_line_payment,
     complete_ecpay_payment,
     cancel_order_and_restore_stock,
+    add_product,
+    update_product,
+    delete_product,
+    get_admin_orders,
+    update_admin_order_status,
+    log_admin_action,
+    get_admin_audit_logs,
 )
+from styles import STYLESHEET
 
 
 def load_local_env():
@@ -144,6 +157,11 @@ def ecpay_result_token(order_id):
 init_db()
 
 
+@app.get("/style.css")
+def style_sheet():
+    return Response(STYLESHEET, mimetype="text/css")
+
+
 def get_current_user():
     user_id = session.get("user_id")
     if user_id is None:
@@ -151,6 +169,8 @@ def get_current_user():
     user = get_user_by_id(user_id)
     if user is None:
         session.pop("user_id", None)
+    elif not user.get("avatar_url"):
+        user["avatar_url"] = "/static/uploads/avatars/default.png"
     return user
 
 
@@ -209,6 +229,18 @@ def login_required(view):
     return wrapped_view
 
 
+def seller_required(view):
+    @wraps(view)
+    def wrapped_view(*args, **kwargs):
+        user = get_current_user()
+        if user is None:
+            return redirect(url_for("login", next=request.path))
+        if user.get("role") != "admin":
+            abort(403)
+        return view(*args, **kwargs)
+    return wrapped_view
+
+
 @app.get("/")
 def index():
     search = request.args.get("q", "").strip()
@@ -248,7 +280,7 @@ def register():
         if not name or len(name) > 80:
             flash("請輸入 1 到 80 個字的姓名。", "danger")
         elif not username or len(username) > 40 or not username.replace("_", "").replace("-", "").isalnum():
-            flash("Username 須為 1 到 40 個英數字、底線或連字號。", "danger")
+            flash("使用者名稱須為 1 到 40 個英數字、底線或連字號。", "danger")
         elif email and ("@" not in email or "." not in email or len(email) > 254):
             flash("請輸入有效的電子郵件地址。", "danger")
         elif len(password) < 8 or len(password) > 256:
@@ -256,12 +288,12 @@ def register():
         elif password != confirm_password:
             flash("兩次輸入的密碼不一致。", "danger")
         elif username_exists(username):
-            flash("這個 username 已經有人使用，請換一個。", "warning")
+            flash("\u9019\u500b\u4f7f\u7528\u8005\u540d\u7a31\u5df2\u6709\u4eba\u4f7f\u7528\uff0c\u8acb\u63db\u4e00\u500b\u3002", "warning")
         else:
             try:
                 user_id = create_user(name, username, email, generate_password_hash(password))
             except sqlite3.IntegrityError:
-                flash("username 或電子郵件已被使用。", "warning")
+                flash("\u4f7f\u7528\u8005\u540d\u7a31\u6216\u96fb\u5b50\u90f5\u4ef6\u5df2\u88ab\u4f7f\u7528\u3002", "warning")
             else:
                 session["user_id"] = user_id
                 flash("註冊成功，歡迎加入！", "success")
@@ -280,11 +312,11 @@ def login():
         password = request.form.get("password", "")
         user = get_user_by_username(username)
         if user is None or not check_password_hash(user["password_hash"], password):
-            flash("Username 或密碼不正確。", "danger")
+            flash("\u4f7f\u7528\u8005\u540d\u7a31\u6216\u5bc6\u78bc\u4e0d\u6b63\u78ba\u3002", "danger")
         else:
             session["user_id"] = user["id"]
             flash(f"歡迎回來，{user['username']}！", "success")
-            return redirect(next_url or url_for("index"))
+            return redirect(next_url or (url_for("seller_dashboard") if user.get("role") == "admin" else url_for("index")))
     return render_template(
         "auth.html",
         mode="login",
@@ -346,25 +378,90 @@ def google_callback():
                 or identity.get("email_verified") != "true"
                 or not identity.get("sub") or not identity.get("email")):
             raise ValueError("Invalid Google identity")
-        user = create_or_link_google_user(
-            identity.get("name", "Google 會員"),
-            identity["email"],
-            identity["sub"],
-            generate_password_hash(secrets.token_urlsafe(48)),
-        )
+        user = get_user_by_google_sub(identity["sub"])
+        if not user:
+            user = get_user_by_email(identity["email"])
+            if user:
+                user = create_or_link_google_user(
+                    identity.get("name", ""), identity["email"], identity["sub"],
+                    generate_password_hash(secrets.token_urlsafe(48)),
+                )
+            else:
+                session["pending_google_user"] = {
+                    "sub": identity["sub"], "email": identity["email"],
+                    "name": identity.get("name", "")
+                }
+                return redirect(url_for("google_register"))
     except (KeyError, ValueError, urllib.error.URLError, TimeoutError, json.JSONDecodeError) as error:
         app.logger.warning("Google OAuth failed: %s", error)
         flash("Google 登入目前無法完成，請稍後再試。", "danger")
         return redirect(url_for("login"))
     session["user_id"] = user["id"]
     flash(f"登入成功，歡迎 {user['name']}！", "success")
-    return redirect(url_for("index"))
+    return redirect(url_for("seller_dashboard") if user.get("role") == "admin" else url_for("index"))
 
 
-@app.get("/profile")
+@app.route("/auth/google/register", methods=["GET", "POST"])
+def google_register():
+    pending = session.get("pending_google_user")
+    if not pending:
+        flash("請先使用 Google 帳號驗證。", "warning")
+        return redirect(url_for("login"))
+    if request.method == "POST":
+        name = request.form.get("name", "").strip()
+        username = request.form.get("username", "").strip()
+        if not name or len(name) > 80:
+            flash("姓名請輸入 1 到 80 個字元。", "danger")
+        elif not username or len(username) > 40 or not username.replace("_", "").replace("-", "").isalnum():
+            flash("使用者名稱須為 1 到 40 個英數字、底線或連字號。", "danger")
+        elif username_exists(username):
+            flash("這個使用者名稱已有人使用，請換一個。", "warning")
+        else:
+            try:
+                user_id = create_google_user(name, username, pending["email"], pending["sub"],
+                                            generate_password_hash(secrets.token_urlsafe(48)))
+            except sqlite3.IntegrityError:
+                flash("這個使用者名稱已有人使用，請換一個。", "warning")
+            else:
+                session.pop("pending_google_user", None)
+                session["user_id"] = user_id
+                flash(f"??????? {name}?", "success")
+                return redirect(url_for("index"))
+    base = "".join(ch for ch in pending["email"].split("@", 1)[0] if ch.isalnum() or ch in "_-")[:40]
+    suggested_username = base or ""
+    suffix = 1
+    while suggested_username and username_exists(suggested_username):
+        suffix += 1
+        suggested_username = f"{base[:max(1, 40 - len(str(suffix)))]}{suffix}"
+    return render_template("google_register.html", email=pending["email"],
+                           google_name=pending.get("name", ""),
+                           suggested_username=suggested_username)
+
+
+@app.route("/profile", methods=["GET", "POST"])
 @login_required
 def profile():
-    return render_template("profile.html", user=get_current_user())
+    user = get_current_user()
+    if request.method == "POST":
+        photo = request.files.get("avatar")
+        extension = Path(photo.filename or "").suffix.lower()
+        if not photo or not photo.filename:
+            flash("請選擇要上傳的頭貼。", "warning")
+        elif extension not in {".jpg", ".jpeg", ".png", ".webp", ".gif"}:
+            flash("頭貼格式請使用 JPG、PNG、WebP 或 GIF。", "danger")
+        else:
+            data = photo.stream.read(5 * 1024 * 1024 + 1)
+            if len(data) > 5 * 1024 * 1024:
+                flash("頭貼檔案不可超過 5 MB。", "danger")
+            else:
+                filename = f"{user['id']}-{uuid.uuid4().hex}{extension}"
+                avatar_dir = Path(app.root_path) / "static" / "uploads" / "avatars"
+                avatar_dir.mkdir(parents=True, exist_ok=True)
+                (avatar_dir / filename).write_bytes(data)
+                update_user_avatar(user["id"], f"/static/uploads/avatars/{filename}")
+                flash("頭貼已更新。", "success")
+                return redirect(url_for("profile"))
+    return render_template("profile.html", user=user)
 
 
 @app.route("/change-password", methods=["GET", "POST"])
@@ -372,9 +469,12 @@ def profile():
 def change_password():
     user = get_current_user()
     if request.method == "POST":
+        current_password = request.form.get("current_password", "")
         password = request.form.get("password", "")
         confirm_password = request.form.get("confirm_password", "")
-        if len(password) < 8 or len(password) > 256:
+        if not check_password_hash(user["password_hash"], current_password):
+            flash("原密碼不正確。", "danger")
+        elif len(password) < 8 or len(password) > 256:
             flash("新密碼長度需為 8 到 256 個字元。", "danger")
         elif password != confirm_password:
             flash("兩次輸入的新密碼不一致。", "danger")
@@ -416,12 +516,18 @@ def favorite_toggle(product_id):
         return redirect(url_for("login"))
 
     added = toggle_favorite(user["id"], product_id)
+    if request.headers.get("X-Requested-With") == "XMLHttpRequest":
+        return jsonify({"added": added})
     flash("已加入收藏。" if added else "已取消收藏。", "success")
     source = request.form.get("source")
     if source == "favorites":
         return redirect(url_for("favorites"))
     if source == "listing":
-        return redirect(url_for("index"))
+        try:
+            scroll_y = max(0, min(int(request.form.get("scroll_y", "0")), 100000))
+        except (TypeError, ValueError):
+            scroll_y = 0
+        return redirect(url_for("index") + f"#scroll-y-{scroll_y}")
     return redirect(url_for("product_detail", product_id=product_id))
 
 
@@ -429,8 +535,138 @@ def favorite_toggle(product_id):
 @login_required
 def order_history():
     user = get_current_user()
+    statuses = {"pending", "paid", "shipped", "delivered", "cancelled"}
+    selected_status = request.args.get("status", "").strip()
+    if selected_status not in statuses:
+        selected_status = ""
     orders = get_orders_by_user(user["id"])
-    return render_template("order_history.html", orders=orders)
+    if selected_status:
+        orders = [order for order in orders if order["status"] == selected_status]
+    return render_template("order_history.html", orders=orders, selected_status=selected_status)
+
+
+@app.get("/seller")
+@seller_required
+def seller_dashboard():
+    orders = get_admin_orders()
+    products = get_all_products()
+    counts = {status: sum(order["status"] == status for order in orders)
+              for status in ("pending", "paid", "shipped", "delivered", "cancelled")}
+    return render_template("seller_dashboard.html", counts=counts, product_count=len(products), order_count=len(orders))
+
+
+@app.get("/seller/orders")
+@seller_required
+def seller_orders():
+    statuses = {"pending", "paid", "shipped", "delivered", "cancelled"}
+    selected_status = request.args.get("status", "").strip()
+    if selected_status not in statuses:
+        selected_status = ""
+    return render_template("seller_orders.html", orders=get_admin_orders(selected_status), selected_status=selected_status)
+
+
+@app.post("/seller/orders/<int:order_id>/status")
+@seller_required
+def seller_update_order_status(order_id):
+    status = request.form.get("status", "")
+    labels = {"pending": "處理中", "paid": "已付款", "shipped": "已出貨", "delivered": "已送達", "cancelled": "已取消"}
+    if status not in labels:
+        abort(400)
+    user = get_current_user()
+    try:
+        previous = update_admin_order_status(order_id, status)
+    except ValueError as error:
+        flash(str(error), "warning")
+        return redirect(url_for("seller_orders", status=request.form.get("return_status", "")))
+    if previous is None:
+        abort(404)
+    if previous != status:
+        log_admin_action(user["id"], "order_status", "order", order_id,
+                         f"{labels[previous]} -> {labels[status]}")
+        flash(f"訂單 #{order_id} 狀態已更新為「{labels[status]}」。", "success")
+    current_filter = request.form.get("return_status", "")
+    next_filter = status if current_filter and status != "cancelled" else current_filter
+    return redirect(url_for("seller_orders", status=next_filter))
+
+
+def seller_product_form_values():
+    name = request.form.get("name", "").strip()
+    if not name or len(name) > 160:
+        raise ValueError("商品名稱請填寫 1 至 160 個字。")
+    try:
+        price = int(request.form.get("price", ""))
+        stock = int(request.form.get("stock", ""))
+        raw_rating = request.form.get("rating", "").strip()
+        rating = float(raw_rating) if raw_rating else None
+    except ValueError as error:
+        raise ValueError("價格、庫存和評分請輸入有效數字。") from error
+    if price < 0 or stock < 0 or (rating is not None and not 0 <= rating <= 5):
+        raise ValueError("價格與庫存不可小於 0，評分需介於 0 至 5。")
+    return {
+        "name": name, "price": price,
+        "description": request.form.get("description", "").strip(),
+        "categories": request.form.get("categories", "").strip(),
+        "stock": stock, "rating": rating,
+        "colors": request.form.get("colors", "").strip(),
+        "sizes": request.form.get("sizes", "").strip(),
+        "photos": request.form.get("photos", "").strip(),
+    }
+
+
+@app.route("/seller/products", methods=["GET", "POST"])
+@seller_required
+def seller_products():
+    if request.method == "POST":
+        try:
+            values = seller_product_form_values()
+            product_id = add_product(**values)
+        except (ValueError, TypeError) as error:
+            flash(str(error), "warning")
+        else:
+            user = get_current_user()
+            log_admin_action(user["id"], "product_created", "product", product_id, values["name"])
+            flash("商品已新增。", "success")
+            return redirect(url_for("seller_products"))
+    return render_template("seller_products.html", products=get_all_products())
+
+
+@app.route("/seller/products/<int:product_id>/edit", methods=["GET", "POST"])
+@seller_required
+def seller_edit_product(product_id):
+    product = get_product_by_id(product_id)
+    if product is None:
+        abort(404)
+    if request.method == "POST":
+        try:
+            values = seller_product_form_values()
+            update_product(product_id, **values)
+        except (ValueError, TypeError) as error:
+            flash(str(error), "warning")
+        else:
+            user = get_current_user()
+            log_admin_action(user["id"], "product_updated", "product", product_id, values["name"])
+            flash("商品資料已更新。", "success")
+            return redirect(url_for("seller_products"))
+    return render_template("seller_product_form.html", product=product)
+
+
+@app.post("/seller/products/<int:product_id>/delete")
+@seller_required
+def seller_delete_product(product_id):
+    product = get_product_by_id(product_id)
+    if product is None:
+        abort(404)
+    if delete_product(product_id):
+        user = get_current_user()
+        log_admin_action(user["id"], "product_deleted", "product", product_id, product["name"])
+        flash("商品已刪除。", "success")
+    return redirect(url_for("seller_products"))
+
+
+@app.get("/seller/audit")
+@seller_required
+def seller_audit():
+    return render_template("seller_audit.html", logs=get_admin_audit_logs())
 
 
 @app.post("/add/<int:product_id>")
@@ -468,7 +704,7 @@ def add_to_cart(product_id):
                           if str(old_key).split("|", 1)[0] == str(product_id)
                           and isinstance(value, int) and value > 0)
     if product["stock"] <= 0 or already_in_cart + quantity > product["stock"]:
-        flash(f"\u76ee\u524d\u5eab\u5b58\u50c5\u5269 {product['stock']} \u4ef6\u3002", "warning")
+        flash(f"此商品剩餘 {max(0, product['stock'] - already_in_cart)} 個。", "warning")
         return redirect(url_for("cart"))
     cart[key] = min(existing + quantity, 99)
     session["cart"] = cart
@@ -504,6 +740,8 @@ def update_cart_quantity(product_id):
         if max_quantity < 1:
             cart.pop(key, None)
         else:
+            if quantity > max_quantity:
+                flash(f"此商品剩餘 {max_quantity} 個。", "warning")
             cart[key] = min(max(1, quantity), max_quantity)
         session["cart"] = cart
     return redirect(url_for("cart"))
@@ -540,6 +778,7 @@ def checkout_options():
 
 
 @app.post("/checkout")
+@login_required
 def checkout():
     cart = session.get("cart", {})
     if not cart:
