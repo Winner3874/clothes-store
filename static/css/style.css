@@ -528,6 +528,7 @@ body.storefront { background: #f7f5ef !important; color: #293e37; }
 .cart-total strong { color:#29443b; font-size:.98rem; }
 .checkout-button { display:flex; width:100%; align-items:center; justify-content:space-between; padding:13px 16px; border:0; border-radius:11px; background:#294e43; color:#fffefa; font-size:.82rem; font-weight:650; transition:background .18s ease; }
 .checkout-button:hover { background:#1e3e35; color:#fffefa; }
+.cart-page a.checkout-button { text-decoration:none; }
 .checkout-button span { font-size:1.1rem; }
 .cart-card form .checkout-button { margin:0; }
 .clear-button { display:block; margin:12px auto 0; }

@@ -81,7 +81,29 @@ Checkout redirects to LINE Pay Online API v3. Create a LINE Pay sandbox channel,
 LINE_PAY_CHANNEL_ID=your_sandbox_channel_id
 LINE_PAY_CHANNEL_SECRET=your_sandbox_channel_secret
 LINE_PAY_API_BASE=https://sandbox-api-pay.line.me
-LINE_PAY_CALLBACK_BASE_URL=https://your-public-dev-tunnel.example
+# Optional when you open the store through its ngrok HTTPS URL
+# LINE_PAY_CALLBACK_BASE_URL=https://your-public-dev-tunnel.example
 ```
 
-The callback base URL must be reachable by LINE Pay; `localhost` and `127.0.0.1` will not work for redirects from LINE Pay. Omit `LINE_PAY_CALLBACK_BASE_URL` only when the site itself is already running at a publicly reachable HTTPS URL. To use production, set `LINE_PAY_API_BASE=https://api-pay.line.me` and provide production credentials. Keep channel secrets out of source control.
+When checkout is opened through an ngrok HTTPS URL, the app uses that active hostname for LINE Pay callbacks, even if `.env` contains an old ngrok hostname. Open the storefront through the current ngrok URL before checking out, and restart the checkout after restarting ngrok. For localhost or a custom public domain, set `LINE_PAY_CALLBACK_BASE_URL` to a currently reachable HTTPS URL; `localhost` and `127.0.0.1` cannot receive LINE Pay redirects. To use production, set `LINE_PAY_API_BASE=https://api-pay.line.me` and provide production credentials. Keep channel secrets out of source control.
+
+
+## ECPay (stage)
+
+The cart supports ECPay's AIO checkout in addition to LINE Pay. Put your ECPay test merchant credentials in the git-ignored `.env` file:
+
+```text
+ECPAY_MERCHANT_ID=your_stage_merchant_id
+ECPAY_HASH_KEY=your_stage_hash_key
+ECPAY_HASH_IV=your_stage_hash_iv
+ECPAY_STAGE=true
+# Set this to the public HTTPS origin when testing through a tunnel
+ECPAY_CALLBACK_BASE_URL=https://your-public-dev-tunnel.example
+```
+
+ECPay must be able to reach the callback URL. For production, set `ECPAY_STAGE=false` and use your production merchant credentials. The server checks ECPay's `CheckMacValue`, merchant ID, order number, and amount before marking an order paid.
+
+
+## Checkout delivery details
+
+Checkout now collects recipient name and phone, payment method, and one of 7-ELEVEN pickup, FamilyMart pickup, or home delivery. Pickup location name/branch code and address are entered manually; an interactive store locator and shipping fee calculation are not connected yet. Delivery details are stored on the order and shown in order history. Product totals do not include shipping fees.

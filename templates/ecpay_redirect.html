@@ -1,0 +1,12 @@
+<!doctype html>
+<html lang="zh-Hant">
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>前往綠界付款</title></head>
+<body>
+<p>正在前往綠界付款頁面…</p>
+<form id="ecpay-form" method="post" action="{{ payment_url }}">
+{% for name, value in params.items() %}<input type="hidden" name="{{ name }}" value="{{ value }}">{% endfor %}
+<button type="submit">前往付款</button>
+</form>
+<script>document.getElementById("ecpay-form").submit();</script>
+</body>
+</html>

@@ -222,6 +222,11 @@ def init_db():
         for column, definition in {
             "payment_method": "TEXT NOT NULL DEFAULT 'manual'",
             "line_transaction_id": "TEXT",
+            "shipping_method": "TEXT NOT NULL DEFAULT ''",
+            "shipping_location": "TEXT NOT NULL DEFAULT ''",
+            "shipping_address": "TEXT NOT NULL DEFAULT ''",
+            "recipient_name": "TEXT NOT NULL DEFAULT ''",
+            "recipient_phone": "TEXT NOT NULL DEFAULT ''",
         }.items():
             if column not in order_columns:
                 conn.execute(f"ALTER TABLE orders ADD COLUMN {column} {definition}")
@@ -517,7 +522,7 @@ def get_favorite_products(user_id):
 def get_orders_by_user(user_id):
     with get_connection() as conn:
         rows = conn.execute(
-            "SELECT id, total, status, created_at FROM orders WHERE user_id = ? ORDER BY id DESC",
+            "SELECT id, total, status, created_at, shipping_method, shipping_location, shipping_address, recipient_name, recipient_phone FROM orders WHERE user_id = ? ORDER BY id DESC",
             (user_id,),
         ).fetchall()
         orders = []
@@ -686,7 +691,7 @@ def delete_product_image(image_id, product_id):
         return row["image_url"]
 
 
-def create_order(cart, user_id=None, payment_method="manual"):
+def create_order(cart, user_id=None, payment_method="manual", *, shipping_method="", shipping_location="", shipping_address="", recipient_name="", recipient_phone=""):
     """
     根據購物車建立訂單。
     cart 格式：{"1": 2, "3": 1}
@@ -735,9 +740,12 @@ def create_order(cart, user_id=None, payment_method="manual"):
 
         # 建立訂單主表
         cursor = conn.execute("""
-            INSERT INTO orders (user_id, total, status, payment_method)
-            VALUES (?, ?, 'pending', ?)
-        """, (user_id, total, payment_method))
+            INSERT INTO orders (
+                user_id, total, status, payment_method, shipping_method,
+                shipping_location, shipping_address, recipient_name, recipient_phone
+            ) VALUES (?, ?, 'pending', ?, ?, ?, ?, ?, ?)
+        """, (user_id, total, payment_method, shipping_method, shipping_location,
+              shipping_address, recipient_name, recipient_phone))
 
         order_id = cursor.lastrowid
 
@@ -802,6 +810,15 @@ def complete_line_payment(order_id, transaction_id):
         return cursor.rowcount == 1
 
 
+def complete_ecpay_payment(order_id):
+    with get_connection() as conn:
+        cursor = conn.execute(
+            "UPDATE orders SET status = 'paid' WHERE id = ? AND status = 'pending' AND payment_method = 'ecpay'",
+            (order_id,),
+        )
+        return cursor.rowcount == 1
+
+
 def cancel_order_and_restore_stock(order_id):
     with get_connection() as conn:
         conn.execute("BEGIN IMMEDIATE")
@@ -839,7 +856,7 @@ def get_order_details(order_id):
 
         # 查詢訂單基本資料
         order = conn.execute("""
-            SELECT id, total, status, created_at
+            SELECT id, total, status, created_at, shipping_method, shipping_location, shipping_address, recipient_name, recipient_phone
             FROM orders
             WHERE id = ?
         """, (order_id,)).fetchone()

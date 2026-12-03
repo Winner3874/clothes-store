@@ -1,0 +1,76 @@
+<!doctype html>
+<html lang="zh-Hant">
+<head>
+    <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>&#36984;&#25799;&#36865;&#36008;&#33287;&#20184;&#27454; | StyleLab</title>
+    <link href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.0/dist/css/bootstrap.min.css" rel="stylesheet">
+    <link rel="stylesheet" href="{{ url_for('static', filename='css/style.css', v=18) }}">
+</head>
+<body class="storefront">
+<nav class="navbar navbar-dark bg-dark store-nav"><div class="container"><a class="navbar-brand" href="{{ url_for('index') }}">StyleLab</a><a class="nav-link text-white" href="{{ url_for('cart') }}">&#22238;&#36023;&#29289;&#36554;</a></div></nav>
+<main class="container py-4" style="max-width: 900px">
+    <p class="eyebrow">CHECKOUT</p><h1 class="h3 mb-4">&#36984;&#25799;&#36865;&#36008;&#33287;&#20184;&#27454;&#26041;&#24335;</h1>
+    {% with messages = get_flashed_messages(with_categories=true) %}{% for category, message in messages %}<div class="alert alert-{{ category }}" role="status">{{ message }}</div>{% endfor %}{% endwith %}
+    <form action="{{ url_for('checkout') }}" method="post" data-confirm-checkout>
+        <section class="card shadow-sm mb-4"><div class="card-body p-4">
+            <h2 class="h5 mb-3">&#25910;&#20214;&#20154;&#36039;&#26009;</h2>
+            <div class="row g-3">
+                <div class="col-md-6"><label class="form-label" for="recipient-name">&#25910;&#20214;&#20154;</label><input class="form-control" id="recipient-name" name="recipient_name" autocomplete="name" required></div>
+                <div class="col-md-6"><label class="form-label" for="recipient-phone">Contact phone</label><input class="form-control" id="recipient-phone" name="recipient_phone" type="tel" autocomplete="tel" required></div>
+            </div>
+        </div></section>
+        <section class="card shadow-sm mb-4"><div class="card-body p-4">
+            <h2 class="h5 mb-3">&#25910;&#36008;&#26041;&#24335;</h2>
+            <div class="d-flex flex-wrap gap-3 mb-3">
+                <label class="form-check"><input class="form-check-input" type="radio" name="shipping_method" value="711" required><span class="form-check-label">7-ELEVEN &#36229;&#21830;&#21462;&#36008;</span></label>
+                <label class="form-check"><input class="form-check-input" type="radio" name="shipping_method" value="family"><span class="form-check-label">&#20840;&#23478; FamilyMart &#21462;&#36008;</span></label>
+                <label class="form-check"><input class="form-check-input" type="radio" name="shipping_method" value="delivery"><span class="form-check-label">&#23429;&#37197;&#36865;</span></label>
+            </div>
+            <div class="alert alert-info py-2 small">Enter the store name, branch number, and address manually. Store locator is not connected yet.</div>
+            <div id="pickup-fields" class="row g-3" hidden>
+                <div class="col-md-6"><label class="form-label" for="shipping-location">Store name and branch number</label><input class="form-control" id="shipping-location" name="shipping_location" autocomplete="off"></div>
+                <div class="col-md-6"><label class="form-label" for="pickup-address">Store address</label><input class="form-control" id="pickup-address" name="shipping_address" autocomplete="street-address"></div>
+            </div>
+            <div id="delivery-fields" class="mt-3" hidden><label class="form-label" for="delivery-address">&#23429;&#22320;&#22336;</label><textarea class="form-control" id="delivery-address" name="shipping_address" rows="2" autocomplete="street-address"></textarea></div>
+        </div></section>
+        <section class="card shadow-sm mb-4"><div class="card-body p-4">
+            <h2 class="h5 mb-3">&#20184;&#27454;&#26041;&#24335;</h2>
+            <div class="d-grid gap-2">
+                <label class="border rounded p-3"><input class="form-check-input me-2" type="radio" name="payment_method" value="linepay" required>LINE Pay</label>
+                <label class="border rounded p-3"><input class="form-check-input me-2" type="radio" name="payment_method" value="ecpay">&#32160;&#30028;&#20184;&#27454;</label>
+            </div>
+        </div></section>
+        <section class="card shadow-sm mb-4"><div class="card-body p-4">
+            <h2 class="h5 mb-3">&#35330;&#21934;&#26126;&#32048;</h2>
+            {% for item in cart_items %}<div class="d-flex justify-content-between py-1"><span>{{ item.name }} × {{ item.qty }}</span><span>NT$ {{ "{:,}".format(item.subtotal) }}</span></div>{% endfor %}
+            <hr><div class="d-flex justify-content-between fw-bold"><span>&#21830;&#21697;&#23567;&#35336;</span><span>NT$ {{ "{:,}".format(total) }}</span></div>
+            <p class="small text-muted mt-2 mb-0">&#36939;&#36027;&#36996;&#27809;&#32013;&#20837;&#37329;&#38989;&#65292;&#25910;&#36008;&#26041;&#24335;&#26371;&#38568;&#21830;&#24215;&#36939;&#36027;&#35373;&#23450;&#30906;&#35469;&#12290;</p>
+        </div></section>
+        <button class="checkout-button" type="submit">&#30906;&#35469;&#35330;&#21934;&#20006;&#21069;&#24448;&#20184;&#27454;</button>
+    </form>
+</main>
+<script>
+const shippingRadios = document.querySelectorAll('input[name="shipping_method"]');
+const pickupFields = document.getElementById("pickup-fields");
+const deliveryFields = document.getElementById("delivery-fields");
+const pickupLocation = document.getElementById("shipping-location");
+const pickupAddress = document.getElementById("pickup-address");
+const deliveryAddress = document.getElementById("delivery-address");
+function updateShippingFields() {
+    const method = document.querySelector('input[name="shipping_method"]:checked')?.value;
+    const pickup = method === "711" || method === "family";
+    pickupFields.hidden = !pickup;
+    deliveryFields.hidden = method !== "delivery";
+    pickupLocation.required = pickup;
+    pickupAddress.required = pickup;
+    deliveryAddress.required = method === "delivery";
+    pickupLocation.disabled = !pickup;
+    pickupAddress.disabled = !pickup;
+    deliveryAddress.disabled = method !== "delivery";
+}
+shippingRadios.forEach(radio => radio.addEventListener("change", updateShippingFields));
+updateShippingFields();
+</script>
+<script src="{{ url_for('static', filename='js/main.js', v=18) }}"></script>
+</body>
+</html>

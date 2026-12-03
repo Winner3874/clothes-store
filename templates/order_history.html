@@ -13,7 +13,7 @@
         {% if orders %}<div class="d-grid gap-3">
             {% for order in orders %}<article class="card shadow-sm">
                 <div class="card-header d-flex justify-content-between align-items-center flex-wrap gap-2"><strong>訂單 #{{ order.id }}</strong><span class="badge text-bg-secondary">{% if order.status == 'pending' %}處理中{% elif order.status == 'paid' %}已付款{% elif order.status == 'shipped' %}已出貨{% elif order.status == 'completed' %}已完成{% elif order.status == 'cancelled' %}已取消{% else %}{{ order.status }}{% endif %}</span></div>
-                <div class="card-body"><p class="small text-muted">下單時間：{{ order.created_at }}</p><ul class="list-group list-group-flush mb-3">
+                <div class="card-body"><p class="small mb-2"><strong>&#25910;&#36008;:</strong> {% if order.shipping_method == '711' %}7-ELEVEN{% elif order.shipping_method == 'family' %}FamilyMart{% elif order.shipping_method == 'delivery' %}&#23429;&#37197;&#36865;{% else %}&#8212;{% endif %} {{ order.shipping_location }}<br><strong>&#25910;&#20214;&#20154;:</strong> {{ order.recipient_name }} {{ order.recipient_phone }}<br><strong>&#22320;&#22336;:</strong> {{ order.shipping_address }}</p><p class="small text-muted">下單時間：{{ order.created_at }}</p><ul class="list-group list-group-flush mb-3">
                     {% for item in order['items'] %}<li class="list-group-item d-flex justify-content-between px-0"><span>{{ item.product_name }}{% if item.selected_options %} ({{ item.selected_options }}){% endif %} × {{ item.quantity }}</span><span>NT$ {{ "{:,}".format(item.unit_price * item.quantity) }}</span></li>{% endfor %}
                 </ul><div class="text-end fw-bold">訂單金額：NT$ {{ "{:,}".format(order.total) }}</div></div>
             </article>{% endfor %}

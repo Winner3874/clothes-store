@@ -10,6 +10,7 @@ import uuid
 import urllib.parse
 import urllib.request
 import urllib.error
+from datetime import datetime
 from functools import wraps
 
 from flask import Flask, abort, flash, redirect, render_template, request, send_from_directory, session, url_for
@@ -35,6 +36,7 @@ from database import (
     set_line_transaction,
     get_order_for_payment,
     complete_line_payment,
+    complete_ecpay_payment,
     cancel_order_and_restore_stock,
 )
 
@@ -101,6 +103,42 @@ def line_pay_request(path, body):
 def linepay_callback_token(order_id):
     secret = app.secret_key.encode("utf-8")
     return hmac.new(secret, f"linepay:{order_id}".encode(), hashlib.sha256).hexdigest()
+
+
+def linepay_callback_base_url():
+    """Use the active ngrok host when checkout itself came through ngrok."""
+    host = request.host.lower().split(":", 1)[0]
+    ngrok_suffixes = (".ngrok-free.app", ".ngrok-free.dev", ".ngrok.app", ".ngrok.io")
+    if any(host.endswith(suffix) for suffix in ngrok_suffixes):
+        return f"https://{request.host}".rstrip("/")
+    return os.environ.get("LINE_PAY_CALLBACK_BASE_URL", request.url_root.rstrip("/")).rstrip("/")
+
+
+def ecpay_checksum(params):
+    """Build ECPay's SHA256 CheckMacValue for AIO requests and callbacks."""
+    hash_key = os.environ.get("ECPAY_HASH_KEY", "").strip()
+    hash_iv = os.environ.get("ECPAY_HASH_IV", "").strip()
+    if not hash_key or not hash_iv:
+        raise RuntimeError("請在 .env 設定 ECPAY_HASH_KEY 和 ECPAY_HASH_IV")
+    values = "&".join(
+        f"{key}={params[key]}" for key in sorted(params, key=str.lower)
+        if key.lower() != "checkmacvalue"
+    )
+    raw = f"HashKey={hash_key}&{values}&HashIV={hash_iv}"
+    encoded = urllib.parse.quote_plus(raw, safe="").lower()
+    for source, target in (("%2d", "-"), ("%5f", "_"), ("%2e", "."), ("%21", "!"), ("%2a", "*"), ("%28", "("), ("%29", ")")):
+        encoded = encoded.replace(source, target)
+    return hashlib.sha256(encoded.encode("utf-8")).hexdigest().upper()
+
+
+def ecpay_trade_url():
+    if os.environ.get("ECPAY_STAGE", "true").strip().lower() in ("1", "true", "yes"):
+        return "https://payment-stage.ecpay.com.tw/Cashier/AioCheckOut/V5"
+    return "https://payment.ecpay.com.tw/Cashier/AioCheckOut/V5"
+
+
+def ecpay_result_token(order_id):
+    return hmac.new(app.secret_key.encode("utf-8"), f"ecpay:{order_id}".encode(), hashlib.sha256).hexdigest()
 
 # 啟動時確認資料表存在
 init_db()
@@ -493,6 +531,14 @@ def clear_cart():
     return redirect(url_for("cart"))
 
 
+@app.get("/checkout")
+def checkout_options():
+    cart_items, total = get_cart_items()
+    if not cart_items:
+        return redirect(url_for("cart"))
+    return render_template("checkout_options.html", cart_items=cart_items, total=total)
+
+
 @app.post("/checkout")
 def checkout():
     cart = session.get("cart", {})
@@ -502,8 +548,55 @@ def checkout():
     order_id = None
     try:
         user = get_current_user()
-        order_id, total = create_order(cart, user_id=user["id"] if user else None, payment_method="linepay")
-        base_url = os.environ.get("LINE_PAY_CALLBACK_BASE_URL", request.url_root.rstrip("/"))
+        payment_method = request.form.get("payment_method", "linepay")
+        if payment_method not in ("linepay", "ecpay"):
+            flash("請選擇有效的付款方式。", "warning")
+            return redirect(url_for("checkout_options"))
+        shipping_method = request.form.get("shipping_method", "")
+        if shipping_method not in ("711", "family", "delivery"):
+            flash("請選擇收貨方式。", "warning")
+            return redirect(url_for("checkout_options"))
+        recipient_name = request.form.get("recipient_name", "").strip()
+        recipient_phone = request.form.get("recipient_phone", "").strip()
+        shipping_location = request.form.get("shipping_location", "").strip() if shipping_method in ("711", "family") else ""
+        shipping_address = request.form.get("shipping_address", "").strip()
+        if not recipient_name or not recipient_phone or not shipping_address or (shipping_method in ("711", "family") and not shipping_location):
+            flash("請填寫收件人、電話和完整的收貨地點。", "warning")
+            return redirect(url_for("checkout_options"))
+        order_id, total = create_order(
+            cart, user_id=user["id"] if user else None, payment_method=payment_method,
+            shipping_method=shipping_method, shipping_location=shipping_location,
+            shipping_address=shipping_address, recipient_name=recipient_name,
+            recipient_phone=recipient_phone,
+        )
+        if payment_method == "ecpay":
+            merchant_id = os.environ.get("ECPAY_MERCHANT_ID", "").strip()
+            if not merchant_id:
+                raise RuntimeError("請在 .env 設定 ECPAY_MERCHANT_ID")
+            callback_base = os.environ.get("ECPAY_CALLBACK_BASE_URL", request.url_root.rstrip("/")).rstrip("/")
+            item_names = []
+            for key, quantity in cart.items():
+                product_id = int(str(key).split("|", 1)[0])
+                product = get_product_by_id(product_id)
+                if product:
+                    item_names.append(f"{product['name']} x {int(quantity)}")
+            params = {
+                "MerchantID": merchant_id,
+                "MerchantTradeNo": f"SL{order_id:018d}",
+                "MerchantTradeDate": datetime.now().strftime("%Y/%m/%d %H:%M:%S"),
+                "PaymentType": "aio",
+                "TotalAmount": str(total),
+                "TradeDesc": "StyleLab Order",
+                "ItemName": "#".join(item_names)[:200],
+                "ReturnURL": callback_base + url_for("ecpay_notify"),
+                "OrderResultURL": callback_base + url_for("ecpay_result", order_id=order_id, token=ecpay_result_token(order_id)),
+                "ChoosePayment": "ALL",
+                "EncryptType": "1",
+            }
+            params["CheckMacValue"] = ecpay_checksum(params)
+            session.pop("cart", None)
+            return render_template("ecpay_redirect.html", payment_url=ecpay_trade_url(), params=params)
+        base_url = linepay_callback_base_url()
         products = []
         for key, quantity in cart.items():
             product_id = int(str(key).split("|", 1)[0])
@@ -532,6 +625,48 @@ def checkout():
             cancel_order_and_restore_stock(order_id)
         flash(str(error), "warning")
         return redirect(url_for("cart"))
+
+
+@app.post("/payment/ecpay/notify")
+def ecpay_notify():
+    data = request.form.to_dict()
+    try:
+        valid = hmac.compare_digest(data.get("CheckMacValue", ""), ecpay_checksum(data))
+    except RuntimeError:
+        return "0|設定錯誤", 500
+    try:
+        merchant_id = os.environ.get("ECPAY_MERCHANT_ID", "").strip()
+        trade_no = data.get("MerchantTradeNo", "")
+        if not valid or data.get("MerchantID") != merchant_id or data.get("RtnCode") != "1":
+            return "0|驗證失敗", 400
+        if not trade_no.startswith("SL") or not trade_no[2:].isdigit():
+            return "0|訂單不存在", 400
+        order_id = int(trade_no[2:])
+        order = get_order_for_payment(order_id)
+        if (not order or order["payment_method"] != "ecpay"
+                or int(data.get("TradeAmt", -1)) != order["total"]):
+            return "0|訂單資料不符", 400
+        if order["status"] == "paid" or complete_ecpay_payment(order_id):
+            return "1|OK"
+        return "0|訂單狀態不符", 400
+    except (TypeError, ValueError):
+        return "0|通知資料錯誤", 400
+
+
+@app.route("/payment/ecpay/result/<int:order_id>", methods=["GET", "POST"])
+def ecpay_result(order_id):
+    token = request.values.get("token", "")
+    if not hmac.compare_digest(token, ecpay_result_token(order_id)):
+        flash("找不到這筆綠界訂單。", "warning")
+        return redirect(url_for("index"))
+    order = get_order_for_payment(order_id)
+    if not order or order["payment_method"] != "ecpay":
+        flash("找不到這筆綠界訂單。", "warning")
+        return redirect(url_for("index"))
+    if order["status"] == "paid":
+        return render_template("checkout_success.html", order=get_order_details(order_id))
+    flash("付款結果正在確認中，請稍後查看購買紀錄。", "info")
+    return redirect(url_for("order_history") if order["user_id"] else url_for("index"))
 
 
 @app.get("/payment/linepay/confirm")
