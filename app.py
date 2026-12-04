@@ -1,6 +1,7 @@
 
 import os
 import json
+import re
 import secrets
 import sqlite3
 import base64
@@ -13,6 +14,7 @@ import urllib.request
 import urllib.error
 from datetime import datetime
 from functools import wraps
+from itsdangerous import BadSignature, SignatureExpired, URLSafeTimedSerializer
 
 from flask import Flask, Response, abort, flash, jsonify, redirect, render_template, request, send_from_directory, session, url_for
 from werkzeug.security import check_password_hash, generate_password_hash
@@ -148,6 +150,15 @@ def ecpay_trade_url():
     if os.environ.get("ECPAY_STAGE", "true").strip().lower() in ("1", "true", "yes"):
         return "https://payment-stage.ecpay.com.tw/Cashier/AioCheckOut/V5"
     return "https://payment.ecpay.com.tw/Cashier/AioCheckOut/V5"
+
+
+def ecpay_logistics_subtype(method):
+    suffix = "711" if method == "711" else "FAMILY"
+    return os.environ.get(f"ECPAY_LOGISTICS_SUBTYPE_{suffix}", "UNIMART" if method == "711" else "FAMI").strip()
+
+
+def ecpay_map_serializer():
+    return URLSafeTimedSerializer(app.secret_key, salt="ecpay-store-map")
 
 
 def ecpay_result_token(order_id):
@@ -774,7 +785,78 @@ def checkout_options():
     cart_items, total = get_cart_items()
     if not cart_items:
         return redirect(url_for("cart"))
-    return render_template("checkout_options.html", cart_items=cart_items, total=total)
+    selected_store = session.get("ecpay_selected_store")
+    return render_template("checkout_options.html", cart_items=cart_items, total=total, selected_store=selected_store)
+
+
+@app.post("/checkout/store-map")
+@login_required
+def checkout_store_map():
+    method = request.form.get("shipping_method", "")
+    if method not in ("711", "family"):
+        abort(400)
+    merchant_id = os.environ.get("ECPAY_MERCHANT_ID", "").strip()
+    if not merchant_id:
+        flash("請先設定綠界商店代號，才能開啟超商選店。", "warning")
+        return redirect(url_for("checkout_options"))
+    subtype = ecpay_logistics_subtype(method)
+    if subtype not in (("UNIMART", "UNIMARTC2C") if method == "711" else ("FAMI", "FAMIC2C")):
+        abort(500)
+    trade_no = "SL" + uuid.uuid4().hex[:18].upper()
+    map_token = ecpay_map_serializer().dumps({"trade_no": trade_no, "method": method})
+    reply_url = url_for("ecpay_store_map_reply", token=map_token, _external=True)
+    callback_base = os.environ.get("ECPAY_CALLBACK_BASE_URL", "").strip().rstrip("/")
+    if callback_base:
+        reply_url = callback_base + url_for("ecpay_store_map_reply", token=map_token)
+    params = {
+        "MerchantID": merchant_id,
+        "MerchantTradeNo": trade_no,
+        "LogisticsType": "CVS",
+        "LogisticsSubType": subtype,
+        "IsCollection": "N",
+        "ServerReplyURL": reply_url,
+    }
+    if method == "family":
+        params["Device"] = "0"
+    stage = os.environ.get("ECPAY_STAGE", "true").strip().lower() in ("1", "true", "yes")
+    map_url = "https://logistics-stage.ecpay.com.tw/Express/map" if stage else "https://logistics.ecpay.com.tw/Express/map"
+    return render_template("ecpay_store_map.html", map_url=map_url, params=params)
+
+
+@app.post("/payment/ecpay/store-map/<token>")
+def ecpay_store_map_reply(token):
+    try:
+        state = ecpay_map_serializer().loads(token, max_age=15 * 60)
+    except (BadSignature, SignatureExpired):
+        abort(400)
+    method = state.get("method")
+    expected_subtype = ecpay_logistics_subtype(method) if method in ("711", "family") else ""
+    data = request.form
+    if (not expected_subtype or data.get("MerchantTradeNo") != state.get("trade_no")
+            or data.get("LogisticsSubType") != expected_subtype
+            or not data.get("CVSStoreName") or not data.get("CVSAddress")):
+        abort(400)
+    store_name = data.get("CVSStoreName", "").strip()
+    store_id = data.get("CVSStoreID", "").strip()
+    completion_token = ecpay_map_serializer().dumps({
+        "method": method,
+        "location": f"{store_name}（{store_id}）" if store_id else store_name,
+        "address": data.get("CVSAddress", "").strip(),
+    })
+    return redirect(url_for("ecpay_store_map_complete", token=completion_token))
+
+
+@app.get("/checkout/store-map/complete/<token>")
+@login_required
+def ecpay_store_map_complete(token):
+    try:
+        selection = ecpay_map_serializer().loads(token, max_age=5 * 60)
+    except (BadSignature, SignatureExpired):
+        abort(400)
+    if selection.get("method") not in ("711", "family"):
+        abort(400)
+    session["ecpay_selected_store"] = selection
+    return redirect(url_for("checkout_options"))
 
 
 @app.post("/checkout")
@@ -789,18 +871,32 @@ def checkout():
         user = get_current_user()
         payment_method = request.form.get("payment_method", "linepay")
         if payment_method not in ("linepay", "ecpay"):
-            flash("請選擇有效的付款方式。", "warning")
+            flash("payment_method", "checkout_validation")
             return redirect(url_for("checkout_options"))
         shipping_method = request.form.get("shipping_method", "")
         if shipping_method not in ("711", "family", "delivery"):
-            flash("請選擇收貨方式。", "warning")
+            flash("shipping_method", "checkout_validation")
             return redirect(url_for("checkout_options"))
         recipient_name = request.form.get("recipient_name", "").strip()
         recipient_phone = request.form.get("recipient_phone", "").strip()
-        shipping_location = request.form.get("shipping_location", "").strip() if shipping_method in ("711", "family") else ""
-        shipping_address = request.form.get("shipping_address", "").strip()
-        if not recipient_name or not recipient_phone or not shipping_address or (shipping_method in ("711", "family") and not shipping_location):
-            flash("請填寫收件人、電話和完整的收貨地點。", "warning")
+        if not recipient_name:
+            flash("recipient_name", "checkout_validation")
+            return redirect(url_for("checkout_options"))
+        if not recipient_phone or not re.fullmatch(r"09\d{8}", recipient_phone):
+            flash("recipient_phone", "checkout_validation")
+            return redirect(url_for("checkout_options"))
+        selected_store = session.get("ecpay_selected_store", {})
+        if shipping_method in ("711", "family"):
+            if selected_store.get("method") != shipping_method:
+                flash(f"pickup_{shipping_method}", "checkout_validation")
+                return redirect(url_for("checkout_options"))
+            shipping_location = selected_store["location"]
+            shipping_address = selected_store["address"]
+        else:
+            shipping_location = ""
+            shipping_address = request.form.get("shipping_address", "").strip()
+        if shipping_method == "delivery" and not shipping_address:
+            flash("delivery_address", "checkout_validation")
             return redirect(url_for("checkout_options"))
         order_id, total = create_order(
             cart, user_id=user["id"] if user else None, payment_method=payment_method,
@@ -808,6 +904,7 @@ def checkout():
             shipping_address=shipping_address, recipient_name=recipient_name,
             recipient_phone=recipient_phone,
         )
+        session.pop("ecpay_selected_store", None)
         if payment_method == "ecpay":
             merchant_id = os.environ.get("ECPAY_MERCHANT_ID", "").strip()
             if not merchant_id:

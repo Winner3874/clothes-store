@@ -1,0 +1,18 @@
+<!doctype html>
+<html lang="zh-Hant">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>前往選擇取貨門市</title>
+    <style>body{font-family:system-ui,sans-serif;max-width:620px;margin:3rem auto;padding:0 1rem;color:#26332e}button{padding:.7rem 1rem;background:#294e43;color:white;border:0;border-radius:6px;font-size:1rem}</style>
+</head>
+<body>
+    <h1>正在開啟超商門市地圖…</h1>
+    <p>若頁面沒有自動跳轉，請按下方按鈕。</p>
+    <form id="ecpay-map" method="post" action="{{ map_url }}">
+        {% for name, value in params.items() %}<input type="hidden" name="{{ name }}" value="{{ value }}">{% endfor %}
+        <button type="submit">前往選擇門市</button>
+    </form>
+    <script>document.getElementById("ecpay-map").submit();</script>
+</body>
+</html>

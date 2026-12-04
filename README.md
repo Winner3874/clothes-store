@@ -156,8 +156,11 @@ ECPAY_HASH_KEY=your_stage_hash_key
 ECPAY_HASH_IV=your_stage_hash_iv
 ECPAY_STAGE=true
 ECPAY_CALLBACK_BASE_URL=https://your-public-dev-tunnel.example
+# Set these to the logistics products enabled for your ECPay merchant account:
+ECPAY_LOGISTICS_SUBTYPE_711=UNIMART
+ECPAY_LOGISTICS_SUBTYPE_FAMILY=FAMI
 ```
 
 ECPay must be able to reach the callback URL. For production, set `ECPAY_STAGE=false` and use production credentials.
 
-Checkout collects a recipient name and phone plus 7-ELEVEN pickup, FamilyMart pickup, or home delivery details. Pickup branch and address are entered manually; store locator and shipping fee calculation are not integrated. Delivery details are saved on the order.
+Convenience store pickup opens ECPay's official store map and returns the selected branch name and address to checkout. The default logistics subtypes are B2C (`UNIMART` for 7-ELEVEN and `FAMI` for FamilyMart); set them to `UNIMARTC2C` and `FAMIC2C` if those are the products enabled for your merchant account. ECPay must enable the matching logistics products for the merchant ID. The stage map uses test stores; use production credentials and `ECPAY_STAGE=false` to show real stores. This integrates store selection only; creating shipping orders and calculating shipping fees still need separate logistics integration.
