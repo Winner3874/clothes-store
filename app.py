@@ -52,6 +52,18 @@ from database import (
     update_admin_order_status,
     log_admin_action,
     get_admin_audit_logs,
+    get_product_reviews,
+    get_product_review_summary,
+    save_product_review,
+    update_product_review,
+    delete_product_review,
+    get_product_review_reply_by_id,
+    delete_product_review_reply,
+    get_reviews_by_user,
+    get_product_review_by_id,
+    toggle_product_review_like,
+    add_product_review_reply,
+    get_admin_product_reviews,
 )
 from styles import STYLESHEET
 
@@ -276,7 +288,144 @@ def product_detail(product_id):
         abort(404)
     user = get_current_user()
     is_favorite = bool(user and product_id in get_favorite_product_ids(user["id"]))
-    return render_template("product_detail.html", product=product, is_favorite=is_favorite)
+    review_summary = get_product_review_summary(product_id)
+    selected_rating = request.args.get("rating", "")
+    if selected_rating not in {"1", "2", "3", "4", "5"}:
+        selected_rating = ""
+    can_review = bool(user)
+    sort_order = request.args.get("sort", "popular")
+    if sort_order not in {"newest", "highest", "lowest", "popular"}:
+        sort_order = "newest"
+    reviews = get_product_reviews(product_id, sort_order, user["id"] if user else None)
+    if selected_rating:
+        reviews = [review for review in reviews if str(review["rating"]) == selected_rating]
+    return render_template("product_detail.html", product=product, is_favorite=is_favorite,
+                           reviews=reviews, review_summary=review_summary,
+                           can_review=can_review,
+                           selected_rating=selected_rating, sort_order=sort_order)
+
+
+@app.post("/product/<int:product_id>/reviews")
+@login_required
+def submit_product_review(product_id):
+    if get_product_by_id(product_id) is None:
+        abort(404)
+    user = get_current_user()
+    try:
+        rating = int(request.form.get("rating", ""))
+    except (TypeError, ValueError):
+        rating = 0
+    comment = request.form.get("comment", "").strip()
+    if not 1 <= rating <= 5:
+        flash("請選擇 1 到 5 顆心的評分。", "warning")
+    elif len(comment) > 1000:
+        flash("評論文字請控制在 1000 字以內。", "warning")
+    else:
+        save_product_review(user["id"], product_id, rating, comment)
+        flash("評論已送出，謝謝你的分享！", "success")
+    return redirect(url_for("product_detail", product_id=product_id) + "#product-reviews")
+
+
+@app.post("/reviews/<int:review_id>/edit")
+@login_required
+def edit_product_review(review_id):
+    review = get_product_review_by_id(review_id)
+    if review is None:
+        abort(404)
+    user = get_current_user()
+    try:
+        rating = int(request.form.get("rating", ""))
+    except (TypeError, ValueError):
+        rating = 0
+    comment = request.form.get("comment", "").strip()
+    if not 1 <= rating <= 5 or len(comment) > 1000:
+        flash("請選擇 1 到 5 顆心，評論文字不可超過 1000 字。", "warning")
+    elif not update_product_review(review_id, user["id"], rating, comment):
+        abort(403)
+    else:
+        flash("評論已更新。", "success")
+    return redirect(url_for("product_detail", product_id=review["product_id"]) + f"#review-{review_id}")
+
+
+@app.post("/reviews/<int:review_id>/delete")
+@login_required
+def remove_product_review(review_id):
+    review = get_product_review_by_id(review_id)
+    if review is None:
+        abort(404)
+    user = get_current_user()
+    if not delete_product_review(review_id, user["id"]):
+        abort(403)
+    flash("你的評論和其回覆已刪除。", "success")
+    return redirect(url_for("product_detail", product_id=review["product_id"]) + "#product-reviews")
+
+
+@app.post("/reviews/<int:review_id>/like")
+@login_required
+def product_review_like(review_id):
+    review = get_product_review_by_id(review_id)
+    if review is None:
+        abort(404)
+    user = get_current_user()
+    toggle_product_review_like(review_id, user["id"])
+    return redirect(url_for("product_detail", product_id=review["product_id"],
+                            rating=request.form.get("rating", ""), sort=request.form.get("sort", "newest"))
+                    + f"#review-{review_id}")
+
+
+@app.post("/reviews/<int:review_id>/replies")
+@login_required
+def product_review_reply(review_id):
+    review = get_product_review_by_id(review_id)
+    if review is None:
+        abort(404)
+    comment = request.form.get("comment", "").strip()
+    if not comment or len(comment) > 1000:
+        flash("回覆請填寫 1 到 1000 個字。", "warning")
+    else:
+        user = get_current_user()
+        add_product_review_reply(review_id, user["id"], comment)
+    return redirect(url_for("product_detail", product_id=review["product_id"],
+                            rating=request.form.get("rating", ""), sort=request.form.get("sort", "newest"),
+                            thread=review_id) + f"#review-{review_id}")
+
+
+@app.post("/review-replies/<int:reply_id>/delete")
+@login_required
+def remove_product_review_reply(reply_id):
+    reply = get_product_review_reply_by_id(reply_id)
+    if reply is None:
+        abort(404)
+    user = get_current_user()
+    review = get_product_review_by_id(reply["review_id"])
+    if not delete_product_review_reply(reply_id, user["id"]):
+        abort(403)
+    if request.form.get("return_to") == "seller" and user.get("role") == "admin":
+        return redirect(url_for("seller_reviews", product=request.form.get("product", ""),
+                                rating=request.form.get("rating", "")) + f"#admin-review-{review['id']}")
+    return redirect(url_for("product_detail", product_id=review["product_id"],
+                            rating=request.form.get("rating", ""), sort=request.form.get("sort", "popular"),
+                            thread=review["id"])
+                    + f"#review-{review['id']}")
+
+
+@app.get("/my-reviews")
+@login_required
+def my_reviews():
+    user = get_current_user()
+    all_reviews = get_reviews_by_user(user["id"])
+    selected_rating = request.args.get("rating", "")
+    if selected_rating not in {"1", "2", "3", "4", "5"}:
+        selected_rating = ""
+    selected_product = request.args.get("product", "")
+    products = {str(review["product_id"]): review["product_name"] for review in all_reviews}
+    if selected_product not in products:
+        selected_product = ""
+    reviews = [review for review in all_reviews
+               if (not selected_rating or str(review["rating"]) == selected_rating)
+               and (not selected_product or str(review["product_id"]) == selected_product)]
+    return render_template("my_reviews.html", reviews=reviews, products=products,
+                           selected_rating=selected_rating, selected_product=selected_product)
 
 
 @app.route("/register", methods=["GET", "POST"])
@@ -574,6 +723,40 @@ def seller_orders():
     if selected_status not in statuses:
         selected_status = ""
     return render_template("seller_orders.html", orders=get_admin_orders(selected_status), selected_status=selected_status)
+
+
+@app.get("/seller/reviews")
+@seller_required
+def seller_reviews():
+    products = get_all_products()
+    valid_product_ids = {str(product["id"]) for product in products}
+    selected_product = request.args.get("product", "")
+    if selected_product not in valid_product_ids:
+        selected_product = ""
+    selected_rating = request.args.get("rating", "")
+    if selected_rating not in {"1", "2", "3", "4", "5"}:
+        selected_rating = ""
+    reviews = get_admin_product_reviews(int(selected_product) if selected_product else None,
+                                        int(selected_rating) if selected_rating else None)
+    return render_template("seller_reviews.html", products=products, reviews=reviews,
+                           selected_product=selected_product, selected_rating=selected_rating)
+
+
+@app.post("/seller/reviews/<int:review_id>/replies")
+@seller_required
+def seller_review_reply(review_id):
+    review = get_product_review_by_id(review_id)
+    if review is None:
+        abort(404)
+    comment = request.form.get("comment", "").strip()
+    if not comment or len(comment) > 1000:
+        flash("回覆請填寫 1 到 1000 個字。", "warning")
+    else:
+        user = get_current_user()
+        add_product_review_reply(review_id, user["id"], comment)
+        flash("賣家回覆已送出。", "success")
+    return redirect(url_for("seller_reviews", product=request.form.get("product", ""),
+                            rating=request.form.get("rating", "")) + f"#admin-review-{review_id}")
 
 
 @app.post("/seller/orders/<int:order_id>/status")

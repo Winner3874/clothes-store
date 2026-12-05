@@ -2,6 +2,46 @@
     const formatPrice = (amount) => new Intl.NumberFormat("zh-TW").format(amount);
 
     const initializeInteractions = () => {
+        document.querySelectorAll("[data-review-filter]").forEach((select) => {
+            if (select.dataset.bound) return;
+            select.dataset.bound = "true";
+            select.addEventListener("change", () => select.form?.requestSubmit());
+        });
+        document.querySelectorAll("[data-toggle-review-form]").forEach((button) => {
+            if (button.dataset.bound) return;
+            button.dataset.bound = "true";
+            const initialTarget = document.getElementById(button.dataset.toggleReviewForm);
+            button.setAttribute("aria-expanded", String(Boolean(initialTarget && !initialTarget.hidden)));
+            button.addEventListener("click", () => {
+                const form = document.getElementById(button.dataset.toggleReviewForm);
+                if (!form) return;
+                form.hidden = !form.hidden;
+                button.setAttribute("aria-expanded", String(!form.hidden));
+                if (!form.hidden) {
+                    form.scrollIntoView({behavior:"smooth", block:"nearest"});
+                    form.querySelector("textarea")?.focus({preventScroll:true});
+                }
+            });
+        });
+        document.querySelectorAll("[data-heart-rating]").forEach((rating) => {
+            if (rating.dataset.bound) return;
+            rating.dataset.bound = "true";
+            const setPreview = (value) => { rating.dataset.preview = String(value); };
+            rating.querySelectorAll("label[data-heart-value]").forEach((heart) => {
+                heart.addEventListener("pointerenter", () => setPreview(heart.dataset.heartValue));
+                heart.addEventListener("click", () => {
+                    const input = rating.querySelector(`input[value="${heart.dataset.heartValue}"]`);
+                    if (input) {
+                        input.checked = true;
+                        rating.dataset.selected = heart.dataset.heartValue;
+                    }
+                });
+            });
+            rating.addEventListener("pointerleave", () => { delete rating.dataset.preview; });
+            rating.querySelectorAll("input[type='radio']").forEach((input) => input.addEventListener("change", () => {
+                rating.dataset.selected = input.value;
+            }));
+        });
         document.querySelectorAll("[data-status-filter]").forEach((select) => {
             if (select.dataset.bound) return;
             select.dataset.bound = "true";
@@ -129,6 +169,10 @@
     document.addEventListener("submit", (event) => {
         const form = event.target;
         if (!(form instanceof HTMLFormElement) || form.target === "_blank" || form.method === "dialog") return;
+        if (form.matches("[data-confirm-delete]") && !window.confirm(form.dataset.confirmDelete || "確定要刪除嗎？")) {
+            event.preventDefault();
+            return;
+        }
         if (form.matches(".favorite-form, .favorite-toggle")) {
             event.preventDefault();
             const button = form.querySelector("button[type='submit']");

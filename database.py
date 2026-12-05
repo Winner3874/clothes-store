@@ -255,6 +255,44 @@ def init_db():
                 conn.execute(f"ALTER TABLE orders ADD COLUMN {column} {definition}")
         conn.execute("UPDATE orders SET status = 'delivered' WHERE status = 'completed'")
 
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS product_reviews (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                product_id INTEGER NOT NULL,
+                user_id INTEGER NOT NULL,
+                rating INTEGER NOT NULL CHECK (rating BETWEEN 1 AND 5),
+                comment TEXT NOT NULL DEFAULT '',
+                created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                UNIQUE (product_id, user_id),
+                FOREIGN KEY (product_id) REFERENCES products(id) ON DELETE CASCADE,
+                FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+            )
+        """)
+        review_columns = {row["name"] for row in conn.execute("PRAGMA table_info(product_reviews)")}
+        if "edited_at" not in review_columns:
+            conn.execute("ALTER TABLE product_reviews ADD COLUMN edited_at TEXT")
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS product_review_likes (
+                review_id INTEGER NOT NULL,
+                user_id INTEGER NOT NULL,
+                created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                PRIMARY KEY (review_id, user_id),
+                FOREIGN KEY (review_id) REFERENCES product_reviews(id) ON DELETE CASCADE,
+                FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+            )
+        """)
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS product_review_replies (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                review_id INTEGER NOT NULL,
+                user_id INTEGER NOT NULL,
+                comment TEXT NOT NULL,
+                created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                FOREIGN KEY (review_id) REFERENCES product_reviews(id) ON DELETE CASCADE,
+                FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+            )
+        """)
+
         # 訂單商品明細
         conn.execute("""
             CREATE TABLE IF NOT EXISTS order_items (
@@ -379,6 +417,42 @@ def init_db():
                 conn.execute(f"ALTER TABLE products DROP COLUMN {legacy_column}")
                 product_columns.remove(legacy_column)
 
+    # Reviews used to be unique per member and product. Rebuild the table so
+    # the same member can post multiple separate reviews without losing IDs.
+    migration_conn = sqlite3.connect(DB_PATH)
+    try:
+        migration_conn.execute("PRAGMA foreign_keys = OFF")
+        definition = migration_conn.execute(
+            "SELECT sql FROM sqlite_master WHERE type='table' AND name='product_reviews'"
+        ).fetchone()
+        if definition and "UNIQUE (PRODUCT_ID, USER_ID)" in " ".join((definition[0] or "").upper().split()):
+            migration_conn.execute("BEGIN")
+            migration_conn.execute("""
+                CREATE TABLE product_reviews_new (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    product_id INTEGER NOT NULL,
+                    user_id INTEGER NOT NULL,
+                    rating INTEGER NOT NULL CHECK (rating BETWEEN 1 AND 5),
+                    comment TEXT NOT NULL DEFAULT '',
+                    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                    edited_at TEXT,
+                    FOREIGN KEY (product_id) REFERENCES products(id) ON DELETE CASCADE,
+                    FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+                )
+            """)
+            migration_conn.execute("""
+                INSERT INTO product_reviews_new (id, product_id, user_id, rating, comment, created_at, edited_at)
+                SELECT id, product_id, user_id, rating, comment, created_at, edited_at FROM product_reviews
+            """)
+            migration_conn.execute("DROP TABLE product_reviews")
+            migration_conn.execute("ALTER TABLE product_reviews_new RENAME TO product_reviews")
+            migration_conn.commit()
+    except Exception:
+        migration_conn.rollback()
+        raise
+    finally:
+        migration_conn.close()
+
 
 def _split_csv(value):
     return list(dict.fromkeys(part.strip() for part in (value or "").split(",") if part.strip()))
@@ -438,7 +512,9 @@ def get_all_products(search="", category=""):
     with get_connection() as conn:
         rows = conn.execute("""
             SELECT id, name, price, description AS desc,
-                   categories, photos, category AS legacy_category, stock, rating, colors, sizes
+                   categories, photos, category AS legacy_category, stock,
+                   (SELECT AVG(r.rating) FROM product_reviews r WHERE r.product_id = products.id) AS rating,
+                   colors, sizes
             FROM products
             ORDER BY id
         """).fetchall()
@@ -480,7 +556,9 @@ def get_product_by_id(product_id):
     with get_connection() as conn:
         row = conn.execute("""
             SELECT id, name, price, description AS desc,
-                   categories, photos, category AS legacy_category, stock, rating, colors, sizes
+                   categories, photos, category AS legacy_category, stock,
+                   (SELECT AVG(r.rating) FROM product_reviews r WHERE r.product_id = products.id) AS rating,
+                   colors, sizes
             FROM products WHERE id = ?
         """, (product_id,)).fetchone()
         return _attach_product_images(conn, dict(row)) if row else None
@@ -644,6 +722,146 @@ def get_orders_by_user(user_id):
             order["items"] = [dict(item) for item in items]
             orders.append(order)
         return orders
+
+
+def get_product_reviews(product_id, sort="popular", viewer_id=None):
+    ordering = {"newest": "r.id DESC", "highest": "r.rating DESC, r.id DESC",
+                "lowest": "r.rating ASC, r.id DESC",
+                "popular": "like_count DESC, r.id DESC"}.get(sort, "r.id DESC")
+    with get_connection() as conn:
+        rows = conn.execute(f"""
+            SELECT r.id, r.rating, r.comment, r.created_at, r.edited_at,
+                   u.id AS user_id, u.name, u.role, u.avatar_url,
+                   (SELECT COUNT(*) FROM product_review_likes l WHERE l.review_id = r.id) AS like_count,
+                   EXISTS(SELECT 1 FROM product_review_likes l WHERE l.review_id = r.id AND l.user_id = ?) AS liked
+            FROM product_reviews r JOIN users u ON u.id = r.user_id
+            WHERE r.product_id = ? ORDER BY {ordering}
+        """, (viewer_id or 0, product_id)).fetchall()
+        reviews = [dict(row) for row in rows]
+        for review in reviews:
+            review["replies"] = [dict(reply) for reply in conn.execute("""
+                SELECT p.id, p.user_id, p.comment, p.created_at, u.name, u.role
+                FROM product_review_replies p JOIN users u ON u.id = p.user_id
+                WHERE p.review_id = ? ORDER BY p.id
+            """, (review["id"],)).fetchall()]
+        return reviews
+
+
+def get_product_review_by_id(review_id):
+    with get_connection() as conn:
+        row = conn.execute("SELECT id, product_id, user_id FROM product_reviews WHERE id = ?", (review_id,)).fetchone()
+        return dict(row) if row else None
+
+
+def toggle_product_review_like(review_id, user_id):
+    with get_connection() as conn:
+        exists = conn.execute("SELECT 1 FROM product_review_likes WHERE review_id = ? AND user_id = ?",
+                              (review_id, user_id)).fetchone()
+        if exists:
+            conn.execute("DELETE FROM product_review_likes WHERE review_id = ? AND user_id = ?", (review_id, user_id))
+            return False
+        conn.execute("INSERT INTO product_review_likes (review_id, user_id) VALUES (?, ?)", (review_id, user_id))
+        return True
+
+
+def add_product_review_reply(review_id, user_id, comment):
+    with get_connection() as conn:
+        conn.execute("INSERT INTO product_review_replies (review_id, user_id, comment) VALUES (?, ?, ?)",
+                     (review_id, user_id, comment))
+
+
+def get_admin_product_reviews(product_id=None, rating=None):
+    clauses, params = [], []
+    if product_id:
+        clauses.append("r.product_id = ?")
+        params.append(product_id)
+    if rating:
+        clauses.append("r.rating = ?")
+        params.append(rating)
+    where = " WHERE " + " AND ".join(clauses) if clauses else ""
+    with get_connection() as conn:
+        rows = conn.execute(f"""
+            SELECT r.id, r.product_id, r.rating, r.comment, r.created_at,
+                   p.name AS product_name, u.name AS reviewer_name, u.role AS reviewer_role
+            FROM product_reviews r JOIN products p ON p.id = r.product_id
+            JOIN users u ON u.id = r.user_id {where} ORDER BY r.id DESC
+        """, params).fetchall()
+        reviews = [dict(row) for row in rows]
+        for review in reviews:
+            review["replies"] = [dict(reply) for reply in conn.execute("""
+                SELECT p.id, p.user_id, p.comment, p.created_at, u.name, u.role FROM product_review_replies p
+                JOIN users u ON u.id = p.user_id WHERE p.review_id = ? ORDER BY p.id
+            """, (review["id"],)).fetchall()]
+        return reviews
+
+
+def get_product_review_summary(product_id):
+    with get_connection() as conn:
+        row = conn.execute("""
+            SELECT AVG(rating) AS average, COUNT(*) AS count
+            FROM product_reviews WHERE product_id = ?
+        """, (product_id,)).fetchone()
+        return {"average": round(row["average"], 1) if row["average"] is not None else None,
+                "count": row["count"]}
+
+
+def get_user_product_reviews(user_id, product_id):
+    with get_connection() as conn:
+        rows = conn.execute("""
+            SELECT id, rating, comment FROM product_reviews
+            WHERE user_id = ? AND product_id = ? ORDER BY id DESC
+        """, (user_id, product_id)).fetchall()
+        return [dict(row) for row in rows]
+
+
+def get_reviews_by_user(user_id):
+    with get_connection() as conn:
+        rows = conn.execute("""
+            SELECT r.id, r.product_id, r.rating, r.comment, r.created_at, r.edited_at,
+                   p.name AS product_name
+            FROM product_reviews r JOIN products p ON p.id = r.product_id
+            WHERE r.user_id = ? ORDER BY r.id DESC
+        """, (user_id,)).fetchall()
+        return [dict(row) for row in rows]
+
+
+def save_product_review(user_id, product_id, rating, comment):
+    with get_connection() as conn:
+        conn.execute("""
+            INSERT INTO product_reviews (user_id, product_id, rating, comment)
+            VALUES (?, ?, ?, ?)
+        """, (user_id, product_id, rating, comment))
+
+
+def update_product_review(review_id, user_id, rating, comment):
+    with get_connection() as conn:
+        cursor = conn.execute("""
+            UPDATE product_reviews SET rating = ?, comment = ?, edited_at = CURRENT_TIMESTAMP
+            WHERE id = ? AND user_id = ?
+        """, (rating, comment, review_id, user_id))
+        return cursor.rowcount == 1
+
+
+def delete_product_review(review_id, user_id):
+    with get_connection() as conn:
+        cursor = conn.execute("DELETE FROM product_reviews WHERE id = ? AND user_id = ?",
+                              (review_id, user_id))
+        return cursor.rowcount == 1
+
+
+def get_product_review_reply_by_id(reply_id):
+    with get_connection() as conn:
+        row = conn.execute("""
+            SELECT id, review_id, user_id FROM product_review_replies WHERE id = ?
+        """, (reply_id,)).fetchone()
+        return dict(row) if row else None
+
+
+def delete_product_review_reply(reply_id, user_id):
+    with get_connection() as conn:
+        cursor = conn.execute("DELETE FROM product_review_replies WHERE id = ? AND user_id = ?",
+                              (reply_id, user_id))
+        return cursor.rowcount == 1
 
 
 def get_admin_orders(status=""):
