@@ -1144,4 +1144,19 @@ html { scrollbar-gutter: stable; }
 .seller-review-filter input[name="user"] { min-width:220px; padding:8px 10px; border:1px solid #d9d9d4; border-radius:8px; }
 .public-profile-card { display:grid; justify-items:start; gap:10px; }
 .public-profile-card h1,.public-profile-card p { margin:0; }
+.seller-filter input[name="user"] { min-width:210px; padding:8px 10px; border:1px solid #dfe1e3; border-radius:5px; }
+.seller-audit-filter { flex-wrap:wrap; }
+.seller-audit-filter select { min-width:160px; }
+.seller-audit-entry { overflow:hidden; border:1px solid #e5e5e2; border-radius:8px; background:#fff; }
+.seller-audit-entry>summary { display:flex; align-items:center; flex-wrap:wrap; gap:10px 16px; padding:13px 15px; color:#454c51; cursor:pointer; list-style:none; font-size:.84rem; }
+.seller-audit-entry>summary::-webkit-details-marker { display:none; }
+.seller-audit-entry>summary::before { content:"+"; color:#75664e; font-weight:700; }
+.seller-audit-entry[open]>summary::before { content:"−"; }
+.seller-audit-entry>summary time { min-width:145px; }
+.seller-audit-detail { padding:14px 20px; border-top:1px solid #eee; color:#454c51; font-size:.85rem; }
+.seller-audit-detail h3 { margin:10px 0; font-size:.95rem; }
+.seller-audit-detail dl { display:grid; grid-template-columns:minmax(110px,180px) 1fr; gap:6px 12px; margin:0; }
+.seller-audit-detail dt { color:#6a7074; }
+.seller-audit-detail dd { margin:0; white-space:pre-wrap; overflow-wrap:anywhere; }
+.audit-detail-text { margin:8px 0; white-space:pre-wrap; overflow-wrap:anywhere; }
 '''

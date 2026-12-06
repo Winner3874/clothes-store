@@ -23,6 +23,7 @@ from database import (
     init_db,
     get_all_products,
     get_product_by_id,
+    get_product_admin_values,
     get_product_categories,
     create_order,
     get_order_details,
@@ -52,6 +53,7 @@ from database import (
     update_admin_order_status,
     log_admin_action,
     get_admin_audit_logs,
+    get_admin_audit_actor_options,
     get_product_reviews,
     get_product_review_summary,
     save_product_review,
@@ -762,7 +764,16 @@ def seller_orders():
     selected_status = request.args.get("status", "").strip()
     if selected_status not in statuses:
         selected_status = ""
-    return render_template("seller_orders.html", orders=get_admin_orders(selected_status), selected_status=selected_status)
+    products = get_all_products()
+    selected_product = request.args.get("product", "").strip()
+    valid_product_ids = {str(product["id"]) for product in products}
+    if selected_product not in valid_product_ids:
+        selected_product = ""
+    selected_user = request.args.get("user", "").strip()[:80]
+    return render_template("seller_orders.html",
+                           orders=get_admin_orders(selected_status, selected_product, selected_user),
+                           selected_status=selected_status, products=products,
+                           selected_product=selected_product, selected_user=selected_user)
 
 
 @app.get("/seller/reviews")
@@ -797,6 +808,8 @@ def seller_review_reply(review_id):
     else:
         user = get_current_user()
         add_product_review_reply(review_id, user["id"], comment)
+        log_admin_action(user["id"], "review_reply", "review", review_id,
+                         json.dumps({"reply": comment}, ensure_ascii=False))
         flash("賣家回覆已送出。", "success")
     return redirect(url_for("seller_reviews", product=request.form.get("product", ""),
                             rating=request.form.get("rating", "")) + f"#admin-review-{review_id}")
@@ -814,16 +827,20 @@ def seller_update_order_status(order_id):
         previous = update_admin_order_status(order_id, status)
     except ValueError as error:
         flash(str(error), "warning")
-        return redirect(url_for("seller_orders", status=request.form.get("return_status", "")))
+        return redirect(url_for("seller_orders", status=request.form.get("return_status", ""),
+                                product=request.form.get("return_product", ""),
+                                user=request.form.get("return_user", "")))
     if previous is None:
         abort(404)
     if previous != status:
         log_admin_action(user["id"], "order_status", "order", order_id,
-                         f"{labels[previous]} -> {labels[status]}")
+                         json.dumps({"from": labels[previous], "to": labels[status]}, ensure_ascii=False))
         flash(f"訂單 #{order_id} 狀態已更新為「{labels[status]}」。", "success")
     current_filter = request.form.get("return_status", "")
     next_filter = status if current_filter and status != "cancelled" else current_filter
-    return redirect(url_for("seller_orders", status=next_filter))
+    return redirect(url_for("seller_orders", status=next_filter,
+                            product=request.form.get("return_product", ""),
+                            user=request.form.get("return_user", "")))
 
 
 def seller_product_form_values():
@@ -861,10 +878,16 @@ def seller_products():
             flash(str(error), "warning")
         else:
             user = get_current_user()
-            log_admin_action(user["id"], "product_created", "product", product_id, values["name"])
+            log_admin_action(user["id"], "product_created", "product", product_id,
+                             json.dumps({"name": values["name"], "values": values}, ensure_ascii=False))
             flash("商品已新增。", "success")
-            return redirect(url_for("seller_products"))
-    return render_template("seller_products.html", products=get_all_products())
+            return redirect(url_for("seller_products", category=request.form.get("category_filter", "")))
+    categories = get_product_categories()
+    selected_category = request.args.get("category", "")
+    if selected_category not in categories:
+        selected_category = ""
+    return render_template("seller_products.html", products=get_all_products(category=selected_category),
+                           categories=categories, selected_category=selected_category)
 
 
 @app.route("/seller/products/<int:product_id>/edit", methods=["GET", "POST"])
@@ -876,15 +899,24 @@ def seller_edit_product(product_id):
     if request.method == "POST":
         try:
             values = seller_product_form_values()
+            old_values = get_product_admin_values(product_id)
             update_product(product_id, **values)
         except (ValueError, TypeError) as error:
             flash(str(error), "warning")
         else:
             user = get_current_user()
-            log_admin_action(user["id"], "product_updated", "product", product_id, values["name"])
+            old_fields = {"name": "name", "price": "price", "description": "description",
+                          "categories": "categories", "stock": "stock", "rating": "rating",
+                          "colors": "colors", "sizes": "sizes", "photos": "photos"}
+            changes = {field: {"before": old_values.get(old_fields[field]), "after": value}
+                       for field, value in values.items()
+                       if str(old_values.get(old_fields[field]) or "") != str(value or "")}
+            log_admin_action(user["id"], "product_updated", "product", product_id,
+                             json.dumps({"name": values["name"], "changes": changes}, ensure_ascii=False))
             flash("商品資料已更新。", "success")
-            return redirect(url_for("seller_products"))
-    return render_template("seller_product_form.html", product=product)
+            return redirect(url_for("seller_products", category=request.args.get("category", "")))
+    return render_template("seller_product_form.html", product=product,
+                           categories=get_product_categories())
 
 
 @app.post("/seller/products/<int:product_id>/delete")
@@ -895,15 +927,39 @@ def seller_delete_product(product_id):
         abort(404)
     if delete_product(product_id):
         user = get_current_user()
-        log_admin_action(user["id"], "product_deleted", "product", product_id, product["name"])
+        snapshot = {key: product.get(key) for key in
+                    ("name", "price", "desc", "categories", "stock", "colors", "sizes", "photos")}
+        log_admin_action(user["id"], "product_deleted", "product", product_id,
+                         json.dumps(snapshot, ensure_ascii=False))
         flash("商品已刪除。", "success")
-    return redirect(url_for("seller_products"))
+    return redirect(url_for("seller_products", category=request.form.get("category_filter", "")))
 
 
 @app.get("/seller/audit")
 @seller_required
 def seller_audit():
-    return render_template("seller_audit.html", logs=get_admin_audit_logs())
+    selected_actor = request.args.get("user", "").strip()
+    actor_ids = {str(actor["id"]) for actor in get_admin_audit_actor_options()}
+    if selected_actor not in actor_ids:
+        selected_actor = ""
+    selected_period = request.args.get("period", "")
+    if selected_period not in {"today", "week", "month", "3months", "6months", "year"}:
+        selected_period = ""
+    actions = {"order_status", "product_created", "product_updated", "product_deleted", "review_reply"}
+    selected_action = request.args.get("action", "")
+    if selected_action not in actions:
+        selected_action = ""
+    logs = get_admin_audit_logs(actor_id=int(selected_actor) if selected_actor else None,
+                                period=selected_period, action=selected_action)
+    for log in logs:
+        try:
+            parsed = json.loads(log["details"])
+            log["detail_data"] = parsed if isinstance(parsed, dict) else None
+        except (TypeError, json.JSONDecodeError):
+            log["detail_data"] = None
+    return render_template("seller_audit.html", logs=logs,
+                           actors=get_admin_audit_actor_options(), selected_actor=selected_actor,
+                           selected_period=selected_period, selected_action=selected_action)
 
 
 @app.post("/add/<int:product_id>")

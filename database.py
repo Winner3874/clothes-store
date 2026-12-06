@@ -564,6 +564,15 @@ def get_product_by_id(product_id):
         return _attach_product_images(conn, dict(row)) if row else None
 
 
+def get_product_admin_values(product_id):
+    with get_connection() as conn:
+        row = conn.execute("""
+            SELECT name, price, description, categories, stock, rating, colors, sizes, photos
+            FROM products WHERE id = ?
+        """, (product_id,)).fetchone()
+        return dict(row) if row else None
+
+
 def get_product_categories():
     with get_connection() as conn:
         rows = conn.execute("SELECT categories FROM products").fetchall()
@@ -883,17 +892,25 @@ def delete_product_review_reply(reply_id, user_id):
         return cursor.rowcount == 1
 
 
-def get_admin_orders(status=""):
+def get_admin_orders(status="", product="", user_query=""):
     with get_connection() as conn:
         query = """
             SELECT o.id, o.total, o.status, o.created_at, o.payment_method,
                    u.name AS customer_name, u.username AS customer_username, u.email AS customer_email
             FROM orders o LEFT JOIN users u ON u.id = o.user_id
         """
-        params = ()
+        clauses, params = [], []
         if status:
-            query += " WHERE o.status = ?"
-            params = (status,)
+            clauses.append("o.status = ?")
+            params.append(status)
+        if product:
+            clauses.append("EXISTS (SELECT 1 FROM order_items i WHERE i.order_id = o.id AND (CAST(i.product_id AS TEXT) = ? OR (i.product_id IS NULL AND i.product_name = ?)))")
+            params.extend((str(product), product))
+        if user_query:
+            clauses.append("(u.name LIKE ? OR u.username LIKE ?)")
+            params.extend((f"%{user_query}%", f"%{user_query}%"))
+        if clauses:
+            query += " WHERE " + " AND ".join(clauses)
         query += " ORDER BY o.id DESC"
         orders = [dict(row) for row in conn.execute(query, params).fetchall()]
         for order in orders:
@@ -925,18 +942,42 @@ def log_admin_action(actor_id, action, target_type, target_id=None, details=""):
     with get_connection() as conn:
         conn.execute(
             "INSERT INTO admin_audit_logs (actor_id, action, target_type, target_id, details) VALUES (?, ?, ?, ?, ?)",
-            (actor_id, action, target_type, target_id, details[:500]),
+            (actor_id, action, target_type, target_id, details[:5000]),
         )
 
 
-def get_admin_audit_logs(limit=100):
+def get_admin_audit_actor_options():
     with get_connection() as conn:
         rows = conn.execute("""
-            SELECT l.id, l.action, l.target_type, l.target_id, l.details, l.created_at,
+            SELECT DISTINCT u.id, u.name, u.username FROM admin_audit_logs l
+            JOIN users u ON u.id = l.actor_id ORDER BY u.name COLLATE NOCASE, u.username COLLATE NOCASE
+        """).fetchall()
+        return [dict(row) for row in rows]
+
+
+def get_admin_audit_logs(limit=100, actor_id=None, period="", action=""):
+    with get_connection() as conn:
+        clauses, params = [], []
+        if actor_id:
+            clauses.append("l.actor_id = ?")
+            params.append(actor_id)
+        if action:
+            clauses.append("l.action = ?")
+            params.append(action)
+        period_modifiers = {"today": "start of day", "week": "-6 days", "month": "start of month",
+                            "3months": "-3 months", "6months": "-6 months", "year": "start of year"}
+        if period in period_modifiers:
+            clauses.append("date(l.created_at, '+8 hours') >= date('now', '+8 hours', ?)")
+            params.append(period_modifiers[period])
+        where = " WHERE " + " AND ".join(clauses) if clauses else ""
+        params.append(max(1, min(int(limit), 500)))
+        rows = conn.execute(f"""
+            SELECT l.id, l.action, l.target_type, l.target_id, l.details,
+                   datetime(l.created_at, '+8 hours') AS created_at,
                    u.name AS actor_name, u.username AS actor_username
             FROM admin_audit_logs l LEFT JOIN users u ON u.id = l.actor_id
-            ORDER BY l.id DESC LIMIT ?
-        """, (max(1, min(int(limit), 500)),)).fetchall()
+            {where} ORDER BY l.id DESC LIMIT ?
+        """, params).fetchall()
         return [dict(row) for row in rows]
 
 
