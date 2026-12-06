@@ -65,6 +65,7 @@ from database import (
     toggle_product_review_like,
     add_product_review_reply,
     get_admin_product_reviews,
+    user_can_review_product,
 )
 from styles import STYLESHEET
 
@@ -293,7 +294,7 @@ def product_detail(product_id):
     selected_rating = request.args.get("rating", "")
     if selected_rating not in {"1", "2", "3", "4", "5"}:
         selected_rating = ""
-    can_review = bool(user)
+    can_review = bool(user and user_can_review_product(user["id"], product_id))
     sort_order = request.args.get("sort", "popular")
     if sort_order not in {"newest", "highest", "lowest", "popular"}:
         sort_order = "newest"
@@ -312,6 +313,8 @@ def submit_product_review(product_id):
     if get_product_by_id(product_id) is None:
         abort(404)
     user = get_current_user()
+    if not user_can_review_product(user["id"], product_id):
+        abort(403)
     try:
         rating = int(request.form.get("rating", ""))
     except (TypeError, ValueError):
@@ -368,7 +371,12 @@ def product_review_like(review_id):
     if review is None:
         abort(404)
     user = get_current_user()
-    toggle_product_review_like(review_id, user["id"])
+    added = toggle_product_review_like(review_id, user["id"])
+    if request.headers.get("X-Requested-With") == "XMLHttpRequest":
+        from database import get_product_reviews
+        updated = next(item for item in get_product_reviews(review["product_id"], viewer_id=user["id"])
+                       if item["id"] == review_id)
+        return jsonify(added=added, like_count=updated["like_count"])
     return redirect(url_for("product_detail", product_id=review["product_id"],
                             rating=request.form.get("rating", ""), sort=request.form.get("sort", "newest"))
                     + f"#review-{review_id}")
@@ -386,6 +394,9 @@ def product_review_reply(review_id):
     else:
         user = get_current_user()
         add_product_review_reply(review_id, user["id"], comment)
+        if request.headers.get("X-Requested-With") == "XMLHttpRequest":
+            return jsonify(ok=True, comment=comment, name=user["name"],
+                           created_at=datetime.now().strftime("%Y-%m-%d"))
     return redirect(url_for("product_detail", product_id=review["product_id"],
                             rating=request.form.get("rating", ""), sort=request.form.get("sort", "newest"),
                             thread=review_id) + f"#review-{review_id}")
@@ -645,6 +656,14 @@ def profile():
     return render_template("profile.html", user=user)
 
 
+@app.get("/users/<int:user_id>")
+def public_user_profile(user_id):
+    user = get_user_by_id(user_id)
+    if user is None:
+        abort(404)
+    return render_template("public_profile.html", user=user)
+
+
 @app.route("/change-password", methods=["GET", "POST"])
 @login_required
 def change_password():
@@ -757,10 +776,13 @@ def seller_reviews():
     selected_rating = request.args.get("rating", "")
     if selected_rating not in {"1", "2", "3", "4", "5"}:
         selected_rating = ""
+    selected_user = request.args.get("user", "").strip()[:80]
     reviews = get_admin_product_reviews(int(selected_product) if selected_product else None,
-                                        int(selected_rating) if selected_rating else None)
+                                        int(selected_rating) if selected_rating else None,
+                                        selected_user or None)
     return render_template("seller_reviews.html", products=products, reviews=reviews,
-                           selected_product=selected_product, selected_rating=selected_rating)
+                           selected_product=selected_product, selected_rating=selected_rating,
+                           selected_user=selected_user)
 
 
 @app.post("/seller/reviews/<int:review_id>/replies")

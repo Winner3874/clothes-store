@@ -740,7 +740,7 @@ def get_product_reviews(product_id, sort="popular", viewer_id=None):
         reviews = [dict(row) for row in rows]
         for review in reviews:
             review["replies"] = [dict(reply) for reply in conn.execute("""
-                SELECT p.id, p.user_id, p.comment, p.created_at, u.name, u.role
+                SELECT p.id, p.user_id, p.comment, p.created_at, u.name, u.role, u.avatar_url
                 FROM product_review_replies p JOIN users u ON u.id = p.user_id
                 WHERE p.review_id = ? ORDER BY p.id
             """, (review["id"],)).fetchall()]
@@ -770,7 +770,7 @@ def add_product_review_reply(review_id, user_id, comment):
                      (review_id, user_id, comment))
 
 
-def get_admin_product_reviews(product_id=None, rating=None):
+def get_admin_product_reviews(product_id=None, rating=None, user_query=None):
     clauses, params = [], []
     if product_id:
         clauses.append("r.product_id = ?")
@@ -778,11 +778,15 @@ def get_admin_product_reviews(product_id=None, rating=None):
     if rating:
         clauses.append("r.rating = ?")
         params.append(rating)
+    if user_query:
+        clauses.append("(u.name LIKE ? OR u.username LIKE ?)")
+        params.extend((f"%{user_query}%", f"%{user_query}%"))
     where = " WHERE " + " AND ".join(clauses) if clauses else ""
     with get_connection() as conn:
         rows = conn.execute(f"""
             SELECT r.id, r.product_id, r.rating, r.comment, r.created_at,
-                   p.name AS product_name, u.name AS reviewer_name, u.role AS reviewer_role
+                   p.name AS product_name, u.name AS reviewer_name, u.role AS reviewer_role,
+                   u.username AS reviewer_username
             FROM product_reviews r JOIN products p ON p.id = r.product_id
             JOIN users u ON u.id = r.user_id {where} ORDER BY r.id DESC
         """, params).fetchall()
@@ -812,6 +816,14 @@ def get_user_product_reviews(user_id, product_id):
             WHERE user_id = ? AND product_id = ? ORDER BY id DESC
         """, (user_id, product_id)).fetchall()
         return [dict(row) for row in rows]
+
+
+def user_can_review_product(user_id, product_id):
+    with get_connection() as conn:
+        return conn.execute("""
+            SELECT 1 FROM orders o JOIN order_items i ON i.order_id = o.id
+            WHERE o.user_id = ? AND i.product_id = ? AND o.status = 'delivered' LIMIT 1
+        """, (user_id, product_id)).fetchone() is not None
 
 
 def get_reviews_by_user(user_id):

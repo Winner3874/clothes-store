@@ -37,14 +37,23 @@
             const initialTarget = document.getElementById(button.dataset.toggleReviewForm);
             button.setAttribute("aria-expanded", String(Boolean(initialTarget && !initialTarget.hidden)));
             button.addEventListener("click", () => {
+                button.closest(".review-overflow-menu")?.removeAttribute("open");
                 const form = document.getElementById(button.dataset.toggleReviewForm);
                 if (!form) return;
                 form.hidden = !form.hidden;
-                button.setAttribute("aria-expanded", String(!form.hidden));
-                if (!form.hidden) {
-                    form.scrollIntoView({behavior:"smooth", block:"nearest"});
-                    form.querySelector("textarea")?.focus({preventScroll:true});
+                if (form.matches(".review-edit-form")) {
+                    const oldBody = form.closest(".review-card")?.querySelector(".review-body");
+                    if (oldBody) oldBody.hidden = !form.hidden;
                 }
+                button.setAttribute("aria-expanded", String(!form.hidden));
+                if (!form.hidden) form.querySelector("textarea")?.focus({preventScroll:true});
+            });
+        });
+        document.querySelectorAll(".review-overflow-menu").forEach((menu) => {
+            if (menu.dataset.closeOnActionBound) return;
+            menu.dataset.closeOnActionBound = "true";
+            menu.addEventListener("click", (event) => {
+                if (event.target.closest("button, a, form")) menu.removeAttribute("open");
             });
         });
         document.querySelectorAll("[data-star-rating]").forEach((rating) => {
@@ -65,6 +74,16 @@
             rating.querySelectorAll("input[type='radio']").forEach((input) => input.addEventListener("change", () => {
                 rating.dataset.selected = input.value;
             }));
+        });
+        document.querySelectorAll("[data-card-link]").forEach((card) => {
+            if (card.dataset.bound) return;
+            card.dataset.bound = "true";
+            const openCard = (event) => {
+                if (event.target.closest("a,button,form,details,select,input,textarea")) return;
+                window.location.href = card.dataset.cardLink;
+            };
+            card.addEventListener("click", openCard);
+            card.addEventListener("keydown", (event) => { if (event.key === "Enter" || event.key === " ") { event.preventDefault(); openCard(event); } });
         });
         document.querySelectorAll("[data-status-filter]").forEach((select) => {
             if (select.dataset.bound) return;
@@ -224,6 +243,51 @@
                 form.dataset.saving = "false";
                 button.disabled = false;
             });
+            return;
+        }
+        if (form.matches("[data-review-ajax-like]")) {
+            event.preventDefault();
+            const button = form.querySelector("button");
+            if (!button || form.dataset.saving === "true") return;
+            form.dataset.saving = "true";
+            fetch(form.action, {method:"POST", body:new FormData(form), headers:{"X-Requested-With":"XMLHttpRequest"}, credentials:"same-origin"})
+                .then((response) => { if (!response.ok) throw new Error("Like update failed"); return response.json(); })
+                .then((data) => { button.innerHTML = `${data.added ? "\u2665" : "\u2661"} \u8b9a ${data.like_count}`; })
+                .catch(() => {})
+                .finally(() => { form.dataset.saving = "false"; });
+            return;
+        }
+        if (form.matches("[data-review-ajax-reply]")) {
+            event.preventDefault();
+            const button = form.querySelector("button[type='submit']");
+            const textarea = form.querySelector("textarea[name='comment']");
+            if (!button || !textarea || form.dataset.saving === "true") return;
+            form.dataset.saving = "true";
+            button.disabled = true;
+            fetch(form.action, {method:"POST", body:new FormData(form), headers:{"X-Requested-With":"XMLHttpRequest"}, credentials:"same-origin"})
+                .then((response) => { if (!response.ok) throw new Error("Reply failed"); return response.json(); })
+                .then((data) => {
+                    const card = form.closest(".review-card");
+                    const replies = card?.querySelector(".review-replies");
+                    const empty = replies?.querySelector(".review-note");
+                    if (empty) empty.remove();
+                    const reply = document.createElement("article");
+                    reply.className = "review-reply";
+                    const header = document.createElement("header");
+                    const name = document.createElement("strong"); name.textContent = data.name;
+                    const time = document.createElement("time"); time.textContent = data.created_at;
+                    const body = document.createElement("p"); body.textContent = data.comment;
+                    header.append(name, time); reply.append(header, body); replies?.append(reply);
+                    textarea.value = "";
+                    const toggle = card?.querySelector(".review-reply-toggle");
+                    if (toggle) {
+                        const count = Number.parseInt(toggle.dataset.replyCount || "0", 10) + 1;
+                        toggle.dataset.replyCount = String(count);
+                        toggle.textContent = `-${count} \u5247\u56de\u8986-`;
+                    }
+                })
+                .catch(() => window.alert("\u56de\u8986\u9001\u51fa\u5931\u6557\uff0c\u8acb\u518d\u8a66\u4e00\u6b21\u3002"))
+                .finally(() => { form.dataset.saving = "false"; button.disabled = false; });
             return;
         }
         if (form.matches("[data-product-order-form]")) {
