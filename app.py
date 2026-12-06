@@ -59,6 +59,7 @@ from database import (
     delete_product_review,
     get_product_review_reply_by_id,
     delete_product_review_reply,
+    update_product_review_reply,
     get_reviews_by_user,
     get_product_review_by_id,
     toggle_product_review_like,
@@ -388,6 +389,26 @@ def product_review_reply(review_id):
     return redirect(url_for("product_detail", product_id=review["product_id"],
                             rating=request.form.get("rating", ""), sort=request.form.get("sort", "newest"),
                             thread=review_id) + f"#review-{review_id}")
+
+
+@app.post("/review-replies/<int:reply_id>/edit")
+@login_required
+def edit_product_review_reply(reply_id):
+    reply = get_product_review_reply_by_id(reply_id)
+    if reply is None:
+        abort(404)
+    user = get_current_user()
+    if reply["user_id"] != user["id"]:
+        abort(403)
+    comment = request.form.get("comment", "").strip()
+    review = get_product_review_by_id(reply["review_id"])
+    if not comment or len(comment) > 1000:
+        flash("回覆內容請控制在 1 到 1000 字。", "warning")
+    else:
+        update_product_review_reply(reply_id, user["id"], comment)
+    return redirect(url_for("product_detail", product_id=review["product_id"],
+                            rating=request.form.get("rating", ""), sort=request.form.get("sort", "newest"),
+                            thread=review["id"]) + f"#review-{review['id']}")
 
 
 @app.post("/review-replies/<int:reply_id>/delete")

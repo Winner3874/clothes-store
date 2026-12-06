@@ -852,9 +852,16 @@ def delete_product_review(review_id, user_id):
 def get_product_review_reply_by_id(reply_id):
     with get_connection() as conn:
         row = conn.execute("""
-            SELECT id, review_id, user_id FROM product_review_replies WHERE id = ?
+            SELECT id, review_id, user_id, comment FROM product_review_replies WHERE id = ?
         """, (reply_id,)).fetchone()
         return dict(row) if row else None
+
+
+def update_product_review_reply(reply_id, user_id, comment):
+    with get_connection() as conn:
+        cursor = conn.execute("UPDATE product_review_replies SET comment = ? WHERE id = ? AND user_id = ?",
+                              (comment, reply_id, user_id))
+        return cursor.rowcount == 1
 
 
 def delete_product_review_reply(reply_id, user_id):

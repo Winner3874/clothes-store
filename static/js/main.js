@@ -2,6 +2,30 @@
     const formatPrice = (amount) => new Intl.NumberFormat("zh-TW").format(amount);
 
     const initializeInteractions = () => {
+        document.querySelectorAll("[data-avatar-picker]").forEach((picker) => {
+            const form = picker.closest(".avatar-upload");
+            const input = form?.querySelector("input[type='file']");
+            const options = form?.querySelector("[data-avatar-upload-options]");
+            const fileName = form?.querySelector("[data-avatar-filename]");
+            if (!input || picker.dataset.bound) return;
+            picker.dataset.bound = "true";
+            picker.addEventListener("click", () => {
+                if (window.confirm("是否更改頭像？")) input.click();
+            });
+            input.addEventListener("change", () => {
+                const file = input.files?.[0];
+                if (!file) return;
+                let preview = picker.querySelector("img");
+                if (!preview) {
+                    preview = document.createElement("img");
+                    preview.alt = "";
+                    picker.append(preview);
+                }
+                preview.src = URL.createObjectURL(file);
+                if (options) options.hidden = false;
+                if (fileName) fileName.textContent = `${file.name} · JPG / PNG / WebP / GIF; max 5 MB`;
+            });
+        });
         document.querySelectorAll("[data-review-filter]").forEach((select) => {
             if (select.dataset.bound) return;
             select.dataset.bound = "true";
@@ -23,17 +47,17 @@
                 }
             });
         });
-        document.querySelectorAll("[data-heart-rating]").forEach((rating) => {
+        document.querySelectorAll("[data-star-rating]").forEach((rating) => {
             if (rating.dataset.bound) return;
             rating.dataset.bound = "true";
             const setPreview = (value) => { rating.dataset.preview = String(value); };
-            rating.querySelectorAll("label[data-heart-value]").forEach((heart) => {
-                heart.addEventListener("pointerenter", () => setPreview(heart.dataset.heartValue));
-                heart.addEventListener("click", () => {
-                    const input = rating.querySelector(`input[value="${heart.dataset.heartValue}"]`);
+            rating.querySelectorAll("label[data-star-value]").forEach((star) => {
+                star.addEventListener("pointerenter", () => setPreview(star.dataset.starValue));
+                star.addEventListener("click", () => {
+                    const input = rating.querySelector(`input[value="${star.dataset.starValue}"]`);
                     if (input) {
                         input.checked = true;
-                        rating.dataset.selected = heart.dataset.heartValue;
+                        rating.dataset.selected = star.dataset.starValue;
                     }
                 });
             });
