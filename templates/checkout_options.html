@@ -11,7 +11,7 @@
         .checkout-invalid { border-color:#dc3545 !important; box-shadow:0 0 0 .2rem #dc354533 !important; }
         .checkout-choice-invalid { outline:2px solid #dc3545; outline-offset:4px; border-radius:4px; }
     </style>
-</head>
+{% include "_scroll_restore_head.html" %}</head>
 <body class="storefront">
 <nav class="navbar navbar-dark bg-dark store-nav"><div class="container"><a class="navbar-brand" href="{{ url_for('index') }}">StyleLab</a><a class="nav-link text-white" href="{{ url_for('cart') }}">&#22238;&#36023;&#29289;&#36554;</a></div></nav>
 <main class="container py-4" style="max-width: 900px">
@@ -208,6 +208,6 @@ try {
 } catch (_) { sessionStorage.removeItem("checkout-draft"); }
 updateShippingFields();
 </script>
-<script src="{{ url_for('static', filename='js/main.js', v=18) }}"></script>
+<script src="{{ url_for('static', filename='js/main.js', v=30) }}"></script>
 </body>
 </html>

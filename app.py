@@ -68,6 +68,14 @@ from database import (
     add_product_review_reply,
     get_admin_product_reviews,
     user_can_review_product,
+    get_notifications,
+    get_unread_notification_count,
+    add_notification,
+    add_broadcast_notification,
+    mark_notification_read,
+    mark_all_notifications_read,
+    delete_notification,
+    get_review_owner,
 )
 from styles import STYLESHEET
 
@@ -203,7 +211,11 @@ def get_current_user():
 
 @app.context_processor
 def inject_current_user():
-    return {"current_user": get_current_user(), "cart_count": sum(q for q in session.get("cart", {}).values() if isinstance(q, int) and q > 0)}
+    user = get_current_user()
+    return {"current_user": user,
+            "cart_count": sum(q for q in session.get("cart", {}).values() if isinstance(q, int) and q > 0),
+            "notification_unread_count": get_unread_notification_count(user["id"]) if user else 0,
+            "notification_items": get_notifications(user["id"], 5) if user else []}
 
 
 def get_cart_items():
@@ -395,7 +407,13 @@ def product_review_reply(review_id):
         flash("回覆請填寫 1 到 1000 個字。", "warning")
     else:
         user = get_current_user()
+        owner = get_review_owner(review_id)
         add_product_review_reply(review_id, user["id"], comment)
+        if owner and owner["user_id"] != user["id"]:
+            product = get_product_by_id(owner["product_id"])
+            title = f"\u300c{product['name']}\u300d\u7684\u8a55\u8ad6\u6709\u65b0\u56de\u8986" if product else "\u4f60\u7684\u8a55\u8ad6\u6709\u65b0\u56de\u8986"
+            add_notification(owner["user_id"], title, comment[:180], "reply",
+                             url_for("product_detail", product_id=owner["product_id"]) + f"#review-{review_id}")
         if request.headers.get("X-Requested-With") == "XMLHttpRequest":
             return jsonify(ok=True, comment=comment, name=user["name"],
                            created_at=datetime.now().strftime("%Y-%m-%d"))
@@ -807,7 +825,13 @@ def seller_review_reply(review_id):
         flash("回覆請填寫 1 到 1000 個字。", "warning")
     else:
         user = get_current_user()
+        owner = get_review_owner(review_id)
         add_product_review_reply(review_id, user["id"], comment)
+        if owner and owner["user_id"] != user["id"]:
+            product = get_product_by_id(owner["product_id"])
+            title = f"\u300c{product['name']}\u300d\u7684\u8a55\u8ad6\u6709\u65b0\u56de\u8986" if product else "\u4f60\u7684\u8a55\u8ad6\u6709\u65b0\u56de\u8986"
+            add_notification(owner["user_id"], title, comment[:180], "reply",
+                             url_for("product_detail", product_id=owner["product_id"]) + f"#review-{review_id}")
         log_admin_action(user["id"], "review_reply", "review", review_id,
                          json.dumps({"reply": comment}, ensure_ascii=False))
         flash("賣家回覆已送出。", "success")
@@ -960,6 +984,64 @@ def seller_audit():
     return render_template("seller_audit.html", logs=logs,
                            actors=get_admin_audit_actor_options(), selected_actor=selected_actor,
                            selected_period=selected_period, selected_action=selected_action)
+
+
+@app.get("/notifications")
+@login_required
+def notifications():
+    return render_template("notifications.html", notifications=get_notifications(get_current_user()["id"]))
+
+
+@app.post("/notifications/<int:notification_id>/read")
+@login_required
+def notification_read(notification_id):
+    user = get_current_user()
+    mark_notification_read(notification_id, user["id"])
+    return redirect(request.form.get("return_to") or url_for("notifications"))
+
+
+@app.get("/notifications/<int:notification_id>/open")
+@login_required
+def notification_open(notification_id):
+    user = get_current_user()
+    note = next((item for item in get_notifications(user["id"], 100) if item["id"] == notification_id), None)
+    if note is None:
+        abort(404)
+    mark_notification_read(notification_id, user["id"])
+    return redirect(note["link"] if note["link"].startswith("/") else url_for("notifications"))
+
+
+@app.post("/notifications/<int:notification_id>/delete")
+@login_required
+def notification_delete(notification_id):
+    user = get_current_user()
+    delete_notification(notification_id, user["id"])
+    return redirect(url_for("notifications"))
+
+
+@app.post("/notifications/read-all")
+@login_required
+def notification_read_all():
+    mark_all_notifications_read(get_current_user()["id"])
+    if request.headers.get("X-Requested-With") == "XMLHttpRequest":
+        return jsonify(ok=True)
+    return redirect(url_for("notifications"))
+
+
+@app.route("/seller/notifications", methods=["GET", "POST"])
+@seller_required
+def seller_notifications():
+    if request.method == "POST":
+        title = request.form.get("title", "").strip()
+        message = request.form.get("message", "").strip()
+        if not title or len(title) > 100 or not message or len(message) > 1000:
+            flash("Please provide a title (up to 100 characters) and message (up to 1000 characters).", "warning")
+        else:
+            add_broadcast_notification(title, message)
+            log_admin_action(get_current_user()["id"], "notification_broadcast", "notification",
+                             details=json.dumps({"title": title}, ensure_ascii=False))
+            flash("Notification sent to all customers.", "success")
+    return render_template("seller_notifications.html")
 
 
 @app.post("/add/<int:product_id>")

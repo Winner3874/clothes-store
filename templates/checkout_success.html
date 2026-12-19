@@ -6,7 +6,7 @@
     <link href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.0/dist/css/bootstrap.min.css" rel="stylesheet">
     <link rel="stylesheet" href="{{ url_for('style_sheet') }}">
 <link rel="icon" href="{{ url_for('static', filename='favicon.ico') }}">
-</head>
+{% include "_scroll_restore_head.html" %}</head>
 <body class="bg-light">
     <main class="container py-5"><section class="card success-card mx-auto p-4 p-md-5">
         <h1 class="h3">訂單已送出，謝謝惠顧！</h1>
@@ -18,6 +18,6 @@
         <p class="h4">總金額：NT$ {{ "{:,}".format(order.total) }}</p>
         <a class="btn btn-primary mt-3" href="{{ url_for('index') }}">返回首頁</a>
     </section></main>
-    <script src="{{ url_for('static', filename='js/main.js', v=9) }}"></script>
+    <script src="{{ url_for('static', filename='js/main.js', v=30) }}"></script>
 </body>
 </html>

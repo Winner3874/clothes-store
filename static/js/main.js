@@ -2,6 +2,34 @@
     const formatPrice = (amount) => new Intl.NumberFormat("zh-TW").format(amount);
 
     const initializeInteractions = () => {
+        document.querySelectorAll(".notification-menu[data-read-all-url]").forEach((menu) => {
+            if (menu.dataset.readAllBound) return;
+            menu.dataset.readAllBound = "true";
+            menu.addEventListener("toggle", () => {
+                if (!menu.open || menu.dataset.readAllDone) return;
+                menu.dataset.readAllDone = "true";
+                const badge = menu.querySelector(".notification-count");
+                const unreadCount = badge?.textContent;
+                badge?.remove();
+                fetch(menu.dataset.readAllUrl, {
+                    method: "POST",
+                    credentials: "same-origin",
+                    headers: { "X-Requested-With": "XMLHttpRequest" },
+                }).then((response) => {
+                    if (!response.ok) throw new Error("Could not mark notifications as read");
+                    menu.querySelectorAll(".notification-preview.unread,.notification-preview-card.unread").forEach((item) => item.classList.remove("unread"));
+                    document.querySelectorAll(".notification-card.unread").forEach((item) => item.classList.remove("unread"));
+                    document.querySelectorAll(".notification-unread-label,.notification-read-button,.notification-mark-all").forEach((item) => item.remove());
+                }).catch(() => {
+                    menu.dataset.readAllDone = "";
+                    if (badge && unreadCount) {
+                        badge.textContent = unreadCount;
+                        menu.querySelector("summary")?.append(badge);
+                    }
+                });
+            });
+        });
+
         document.querySelectorAll("[data-avatar-picker]").forEach((picker) => {
             const form = picker.closest(".avatar-upload");
             const input = form?.querySelector("input[type='file']");
@@ -316,13 +344,16 @@
 
     const restoreProductListScroll = () => {
         const match = window.location.hash.match(/^#scroll-y-(\d+)$/);
-        if (!match) return;
-        window.scrollTo(0, Number.parseInt(match[1], 10));
-        history.replaceState(history.state, "", window.location.pathname + window.location.search);
+        if (match) {
+            window.scrollTo(0, Number.parseInt(match[1], 10));
+            history.replaceState(history.state, "", window.location.pathname + window.location.search);
+        }
+        document.documentElement.classList.remove("scroll-restoring");
+        document.querySelector("#scroll-restore-style")?.remove();
     };
-    if (document.readyState === "complete") {
-        requestAnimationFrame(restoreProductListScroll);
+    if (document.readyState === "loading") {
+        document.addEventListener("DOMContentLoaded", restoreProductListScroll, { once: true });
     } else {
-        window.addEventListener("load", restoreProductListScroll, { once: true });
+        restoreProductListScroll();
     }
 })();

@@ -200,6 +200,50 @@ def init_db():
         conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS users_google_sub_unique ON users(google_sub) WHERE google_sub IS NOT NULL")
 
         conn.execute("""
+            CREATE TABLE IF NOT EXISTS notifications (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id INTEGER NOT NULL,
+                title TEXT NOT NULL,
+                message TEXT NOT NULL,
+                kind TEXT NOT NULL DEFAULT 'general',
+                link TEXT NOT NULL DEFAULT '',
+                is_read INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+            )
+        """)
+        conn.execute("CREATE INDEX IF NOT EXISTS notifications_user_unread ON notifications(user_id, is_read, id DESC)")
+        legacy_replies = conn.execute(
+            "SELECT id, link FROM notifications WHERE kind = 'reply' AND title = 'New reply to your review'"
+        ).fetchall()
+        for legacy in legacy_replies:
+            product_id = None
+            path = (legacy["link"] or "").split("#", 1)[0]
+            if "/product/" in path:
+                try:
+                    product_id = int(path.rsplit("/product/", 1)[1])
+                except ValueError:
+                    pass
+            product = conn.execute("SELECT name FROM products WHERE id = ?", (product_id,)).fetchone() if product_id else None
+            title = (f"\u300c{product['name']}\u300d\u7684\u8a55\u8ad6\u6709\u65b0\u56de\u8986"
+                     if product else "\u4f60\u7684\u8a55\u8ad6\u6709\u65b0\u56de\u8986")
+            conn.execute("UPDATE notifications SET title = ? WHERE id = ?", (title, legacy["id"]))
+        legacy_orders = conn.execute(
+            "SELECT id, message FROM notifications WHERE kind = 'delivery' AND title LIKE '%?%'"
+        ).fetchall()
+        for legacy in legacy_orders:
+            order_number = ""
+            try:
+                order_number = str(int((legacy["message"] or "").split("#", 1)[1].split()[0]))
+            except (IndexError, ValueError):
+                pass
+            title = "\u8a02\u55ae\u72c0\u614b\u901a\u77e5"
+            message = (f"\u8a02\u55ae #{order_number} \u72c0\u614b\u5df2\u66f4\u65b0\uff0c\u8acb\u67e5\u770b\u8a02\u55ae\u8a73\u60c5\u3002"
+                       if order_number else "\u8a02\u55ae\u72c0\u614b\u5df2\u66f4\u65b0\uff0c\u8acb\u67e5\u770b\u8a02\u55ae\u8a73\u60c5\u3002")
+            conn.execute("UPDATE notifications SET title = ?, message = ?, link = '/orders' WHERE id = ?",
+                         (title, message, legacy["id"]))
+
+        conn.execute("""
             CREATE TABLE IF NOT EXISTS admin_audit_logs (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 actor_id INTEGER,
@@ -935,7 +979,60 @@ def update_admin_order_status(order_id, status):
         if old_status == status:
             return old_status
         conn.execute("UPDATE orders SET status = ? WHERE id = ?", (status, order_id))
+        if status in {"shipped", "delivered"}:
+            customer = conn.execute("SELECT user_id FROM orders WHERE id = ?", (order_id,)).fetchone()
+            if customer and customer["user_id"]:
+                if status == "shipped":
+                    title, message = "\u8a02\u55ae\u5df2\u51fa\u8ca8", f"\u4f60\u7684\u8a02\u55ae #{order_id} \u5df2\u51fa\u8ca8\u3002"
+                else:
+                    title, message = "\u8a02\u55ae\u5df2\u9001\u9054", f"\u4f60\u7684\u8a02\u55ae #{order_id} \u5df2\u9001\u9054\u3002"
+                conn.execute("INSERT INTO notifications (user_id, title, message, kind, link) VALUES (?, ?, ?, ?, ?)",
+                             (customer["user_id"], title, message, "delivery", "/orders"))
         return old_status
+
+
+def get_notifications(user_id, limit=30):
+    with get_connection() as conn:
+        return [dict(row) for row in conn.execute(
+            "SELECT id, title, message, kind, link, is_read, created_at FROM notifications WHERE user_id = ? ORDER BY id DESC LIMIT ?",
+            (user_id, limit)).fetchall()]
+
+
+def get_unread_notification_count(user_id):
+    with get_connection() as conn:
+        return conn.execute("SELECT COUNT(*) FROM notifications WHERE user_id = ? AND is_read = 0", (user_id,)).fetchone()[0]
+
+
+def add_notification(user_id, title, message, kind="general", link=""):
+    with get_connection() as conn:
+        conn.execute("INSERT INTO notifications (user_id, title, message, kind, link) VALUES (?, ?, ?, ?, ?)",
+                     (user_id, title, message, kind, link))
+
+
+def add_broadcast_notification(title, message):
+    with get_connection() as conn:
+        conn.execute("INSERT INTO notifications (user_id, title, message, kind, link) SELECT id, ?, ?, 'promotion', '/' FROM users WHERE role != 'admin'", (title, message))
+
+
+def mark_notification_read(notification_id, user_id):
+    with get_connection() as conn:
+        return conn.execute("UPDATE notifications SET is_read = 1 WHERE id = ? AND user_id = ?", (notification_id, user_id)).rowcount
+
+
+def delete_notification(notification_id, user_id):
+    with get_connection() as conn:
+        return conn.execute("DELETE FROM notifications WHERE id = ? AND user_id = ?", (notification_id, user_id)).rowcount
+
+
+def mark_all_notifications_read(user_id):
+    with get_connection() as conn:
+        conn.execute("UPDATE notifications SET is_read = 1 WHERE user_id = ?", (user_id,))
+
+
+def get_review_owner(review_id):
+    with get_connection() as conn:
+        row = conn.execute("SELECT user_id, product_id FROM product_reviews WHERE id = ?", (review_id,)).fetchone()
+        return dict(row) if row else None
 
 
 def log_admin_action(actor_id, action, target_type, target_id=None, details=""):

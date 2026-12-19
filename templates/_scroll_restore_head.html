@@ -1,0 +1,10 @@
+<script>
+(() => {
+    if (!/^#scroll-y-\d+$/.test(window.location.hash)) return;
+    document.documentElement.classList.add("scroll-restoring");
+    const style = document.createElement("style");
+    style.id = "scroll-restore-style";
+    style.textContent = "html.scroll-restoring body { visibility: hidden !important; }";
+    document.head.append(style);
+})();
+</script>

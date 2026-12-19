@@ -1,0 +1,20 @@
+<details class="notification-menu" data-read-all-url="{{ url_for('notification_read_all') }}">
+    <summary aria-label="&#36890;&#30693;" title="&#36890;&#30693;">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M18 9a6 6 0 0 0-12 0c0 7-3 7-3 9h18c0-2-3-2-3-9M10 21h4"/></svg>
+        {% if notification_unread_count %}<span class="notification-count">{{ notification_unread_count }}</span>{% endif %}
+    </summary>
+    <div class="notification-popover">
+        <header><strong>&#36890;&#30693;</strong><a href="{{ url_for('notifications') }}">&#26597;&#30475;&#20840;&#37096;</a></header>
+        {% for note in notification_items %}
+            {% if note.kind == 'reply' and note.link %}
+                <a class="notification-preview {% if not note.is_read %}unread{% endif %}" href="{{ url_for('notification_open', notification_id=note.id) }}">
+                    <strong>{{ note.title }}</strong><span>{{ note.message }}</span><time>{{ note.created_at }}</time>
+                </a>
+            {% else %}
+                <div class="notification-preview-card {% if not note.is_read %}unread{% endif %}">
+                    <strong>{{ note.title }}</strong><span>{{ note.message }}</span><time>{{ note.created_at }}</time>
+                </div>
+            {% endif %}
+        {% else %}<p class="notification-empty">&#30446;&#21069;&#27794;&#26377;&#36890;&#30693;</p>{% endfor %}
+    </div>
+</details>
