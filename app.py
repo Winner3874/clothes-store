@@ -12,6 +12,8 @@ from pathlib import Path
 import urllib.parse
 import urllib.request
 import urllib.error
+import smtplib
+from email.message import EmailMessage
 from datetime import datetime
 from functools import wraps
 from itsdangerous import BadSignature, SignatureExpired, URLSafeTimedSerializer
@@ -36,6 +38,8 @@ from database import (
     username_exists,
     update_user_password,
     update_user_avatar,
+    update_user_email_notifications,
+    get_order_notification_recipient,
     get_user_by_id,
     get_favorite_product_ids,
     get_favorite_products,
@@ -98,6 +102,27 @@ def load_local_env():
 
 load_local_env()
 app = Flask(__name__)
+
+
+def send_notification_email(recipient, title, message, link="/"):
+    """Send an opted-in notification through the configured Gmail account."""
+    sender = os.environ.get("GMAIL_ADDRESS", "").strip()
+    app_password = os.environ.get("GMAIL_APP_PASSWORD", "").replace(" ", "").strip()
+    if not recipient or not sender or not app_password:
+        return False
+    email = EmailMessage()
+    email["Subject"] = f"StyleLab notification: {title}"
+    email["From"] = sender
+    email["To"] = recipient
+    email.set_content(f"{title}\n\n{message}\n\nOpen StyleLab: {link}")
+    try:
+        with smtplib.SMTP_SSL("smtp.gmail.com", 465, timeout=10) as smtp:
+            smtp.login(sender, app_password)
+            smtp.send_message(email)
+        return True
+    except (OSError, smtplib.SMTPException) as exc:
+        app.logger.warning("Could not send notification email: %s", exc)
+        return False
 
 app.secret_key = os.environ.get(
     "FLASK_SECRET_KEY",
@@ -412,8 +437,10 @@ def product_review_reply(review_id):
         if owner and owner["user_id"] != user["id"]:
             product = get_product_by_id(owner["product_id"])
             title = f"\u300c{product['name']}\u300d\u7684\u8a55\u8ad6\u6709\u65b0\u56de\u8986" if product else "\u4f60\u7684\u8a55\u8ad6\u6709\u65b0\u56de\u8986"
-            add_notification(owner["user_id"], title, comment[:180], "reply",
-                             url_for("product_detail", product_id=owner["product_id"]) + f"#review-{review_id}")
+            link = url_for("product_detail", product_id=owner["product_id"]) + f"#review-{review_id}"
+            recipient = add_notification(owner["user_id"], title, comment[:180], "reply", link)
+            if recipient and recipient.get("google_sub") and recipient.get("email_notifications"):
+                send_notification_email(recipient.get("email"), title, comment[:180], request.url_root.rstrip("/") + link)
         if request.headers.get("X-Requested-With") == "XMLHttpRequest":
             return jsonify(ok=True, comment=comment, name=user["name"],
                            created_at=datetime.now().strftime("%Y-%m-%d"))
@@ -655,6 +682,11 @@ def google_register():
 def profile():
     user = get_current_user()
     if request.method == "POST":
+        if request.form.get("action") == "notification_preferences":
+            enabled = request.form.get("email_notifications") == "on"
+            update_user_email_notifications(user["id"], enabled)
+            flash("Gmail notification preference saved.", "success")
+            return redirect(url_for("profile"))
         photo = request.files.get("avatar")
         extension = Path(photo.filename or "").suffix.lower()
         if not photo or not photo.filename:
@@ -830,8 +862,10 @@ def seller_review_reply(review_id):
         if owner and owner["user_id"] != user["id"]:
             product = get_product_by_id(owner["product_id"])
             title = f"\u300c{product['name']}\u300d\u7684\u8a55\u8ad6\u6709\u65b0\u56de\u8986" if product else "\u4f60\u7684\u8a55\u8ad6\u6709\u65b0\u56de\u8986"
-            add_notification(owner["user_id"], title, comment[:180], "reply",
-                             url_for("product_detail", product_id=owner["product_id"]) + f"#review-{review_id}")
+            link = url_for("product_detail", product_id=owner["product_id"]) + f"#review-{review_id}"
+            recipient = add_notification(owner["user_id"], title, comment[:180], "reply", link)
+            if recipient and recipient.get("google_sub") and recipient.get("email_notifications"):
+                send_notification_email(recipient.get("email"), title, comment[:180], request.url_root.rstrip("/") + link)
         log_admin_action(user["id"], "review_reply", "review", review_id,
                          json.dumps({"reply": comment}, ensure_ascii=False))
         flash("賣家回覆已送出。", "success")
@@ -857,6 +891,13 @@ def seller_update_order_status(order_id):
     if previous is None:
         abort(404)
     if previous != status:
+        if status in {"shipped", "delivered"}:
+            recipient = get_order_notification_recipient(order_id)
+            if recipient and recipient.get("google_sub") and recipient.get("email_notifications"):
+                title = "Order shipped" if status == "shipped" else "Order delivered"
+                message = f"Your order #{order_id} status has been updated."
+                send_notification_email(recipient.get("email"), title, message,
+                                       request.url_root.rstrip("/") + url_for("order_history"))
         log_admin_action(user["id"], "order_status", "order", order_id,
                          json.dumps({"from": labels[previous], "to": labels[status]}, ensure_ascii=False))
         flash(f"訂單 #{order_id} 狀態已更新為「{labels[status]}」。", "success")
@@ -1037,7 +1078,9 @@ def seller_notifications():
         if not title or len(title) > 100 or not message or len(message) > 1000:
             flash("Please provide a title (up to 100 characters) and message (up to 1000 characters).", "warning")
         else:
-            add_broadcast_notification(title, message)
+            recipients = add_broadcast_notification(title, message)
+            for recipient in recipients:
+                send_notification_email(recipient.get("email"), title, message, request.url_root.rstrip("/") + "/")
             log_admin_action(get_current_user()["id"], "notification_broadcast", "notification",
                              details=json.dumps({"title": title}, ensure_ascii=False))
             flash("Notification sent to all customers.", "success")

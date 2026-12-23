@@ -197,6 +197,8 @@ def init_db():
             conn.execute("ALTER TABLE users ADD COLUMN role TEXT NOT NULL DEFAULT 'customer'")
         if "google_sub" not in user_columns:
             conn.execute("ALTER TABLE users ADD COLUMN google_sub TEXT")
+        if "email_notifications" not in user_columns:
+            conn.execute("ALTER TABLE users ADD COLUMN email_notifications INTEGER NOT NULL DEFAULT 0")
         conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS users_google_sub_unique ON users(google_sub) WHERE google_sub IS NOT NULL")
 
         conn.execute("""
@@ -694,7 +696,7 @@ def create_or_link_google_user(name, email, google_sub, password_hash):
 def get_user_by_id(user_id):
     with get_connection() as conn:
         row = conn.execute(
-            "SELECT id, name, username, email, role, avatar_url FROM users WHERE id = ?", (user_id,)
+            "SELECT id, name, username, email, role, avatar_url, google_sub, email_notifications FROM users WHERE id = ?", (user_id,)
         ).fetchone()
         return dict(row) if row else None
 
@@ -702,6 +704,12 @@ def get_user_by_id(user_id):
 def update_user_avatar(user_id, avatar_url):
     with get_connection() as conn:
         conn.execute("UPDATE users SET avatar_url = ? WHERE id = ?", (avatar_url, user_id))
+
+
+def update_user_email_notifications(user_id, enabled):
+    with get_connection() as conn:
+        conn.execute("UPDATE users SET email_notifications = ? WHERE id = ? AND google_sub IS NOT NULL",
+                     (1 if enabled else 0, user_id))
 
 
 def set_user_role(user_id, role):
@@ -998,6 +1006,16 @@ def get_notifications(user_id, limit=30):
             (user_id, limit)).fetchall()]
 
 
+def get_order_notification_recipient(order_id):
+    with get_connection() as conn:
+        row = conn.execute("""
+            SELECT u.email, u.google_sub, u.email_notifications
+            FROM orders o JOIN users u ON u.id = o.user_id
+            WHERE o.id = ?
+        """, (order_id,)).fetchone()
+        return dict(row) if row else None
+
+
 def get_unread_notification_count(user_id):
     with get_connection() as conn:
         return conn.execute("SELECT COUNT(*) FROM notifications WHERE user_id = ? AND is_read = 0", (user_id,)).fetchone()[0]
@@ -1007,11 +1025,14 @@ def add_notification(user_id, title, message, kind="general", link=""):
     with get_connection() as conn:
         conn.execute("INSERT INTO notifications (user_id, title, message, kind, link) VALUES (?, ?, ?, ?, ?)",
                      (user_id, title, message, kind, link))
+        row = conn.execute("SELECT email, email_notifications, google_sub FROM users WHERE id = ?", (user_id,)).fetchone()
+        return dict(row) if row else None
 
 
 def add_broadcast_notification(title, message):
     with get_connection() as conn:
         conn.execute("INSERT INTO notifications (user_id, title, message, kind, link) SELECT id, ?, ?, 'promotion', '/' FROM users WHERE role != 'admin'", (title, message))
+        return [dict(row) for row in conn.execute("SELECT email FROM users WHERE role != 'admin' AND google_sub IS NOT NULL AND email_notifications = 1 AND email IS NOT NULL")]
 
 
 def mark_notification_read(notification_id, user_id):
