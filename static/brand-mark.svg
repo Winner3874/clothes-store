@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 940 940" role="img" aria-label="StyleLab">
+  <rect width="940" height="940" rx="190" fill="#78664e"/>
+  <g fill="none" stroke="#fffefa" stroke-width="56" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M290 258h491a48 48 0 0 1 48 48v328a48 48 0 0 1-48 48H290L110 470z"/>
+    <path d="m472 375-77 95 77 95"/>
+    <path d="m620 375 77 95-77 95"/>
+    <path d="m560 360-53 220"/>
+  </g>
+  <circle cx="271" cy="470" r="68" fill="#fffefa"/>
+  <circle cx="271" cy="470" r="14" fill="#78664e"/>
+</svg>

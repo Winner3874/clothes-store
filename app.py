@@ -24,6 +24,9 @@ from werkzeug.security import check_password_hash, generate_password_hash
 from database import (
     init_db,
     get_all_products,
+    get_top_ordered_products,
+    record_product_searches,
+    get_product_search_counts,
     get_product_by_id,
     get_product_admin_values,
     get_product_categories,
@@ -309,15 +312,34 @@ def seller_required(view):
 def index():
     search = request.args.get("q", "").strip()
     selected_category = request.args.get("category", "").strip()
-    products = get_all_products(search=search, category=selected_category)
+    sort_mode = request.args.get("sort", "").strip()
+    if sort_mode == "searches":
+        products = get_all_products()
+        search_counts = get_product_search_counts()
+        products.sort(key=lambda product: (-search_counts.get(product["id"], 0), product["id"]))
+    elif sort_mode == "latest":
+        products = get_all_products()
+        products.sort(key=lambda product: (product.get("created_at") or "", product["id"]), reverse=True)
+    elif sort_mode == "rating":
+        products = get_all_products()
+        products.sort(key=lambda product: (product.get("rating") is not None,
+                                           product.get("rating") or 0,
+                                           -product["id"]), reverse=True)
+    else:
+        products = get_all_products(search=search, category=selected_category)
+        if search:
+            record_product_searches(product["id"] for product in products)
+    popular_products = get_top_ordered_products(4) if not search and not selected_category and sort_mode not in {"searches", "latest", "rating"} else []
     user = get_current_user()
     favorite_product_ids = set(get_favorite_product_ids(user["id"])) if user else set()
     return render_template(
         "index.html",
         products=products,
+        popular_products=popular_products,
         categories=get_product_categories(),
         search=search,
         selected_category=selected_category,
+        sort_mode=sort_mode,
         favorite_product_ids=favorite_product_ids,
     )
 

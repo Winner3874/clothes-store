@@ -88,7 +88,8 @@ def init_db():
                 stock INTEGER NOT NULL DEFAULT 20 CHECK (stock >= 0),
                 rating REAL DEFAULT 5 CHECK (rating IS NULL OR (rating >= 0 AND rating <= 5)),
                 colors TEXT NOT NULL DEFAULT 'Black,White',
-                sizes TEXT NOT NULL DEFAULT 'S,M,L'
+                sizes TEXT NOT NULL DEFAULT 'S,M,L',
+                created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
             )
         """)
 
@@ -111,9 +112,11 @@ def init_db():
             "rating": "REAL DEFAULT 5 CHECK (rating IS NULL OR (rating >= 0 AND rating <= 5))",
             "colors": "TEXT NOT NULL DEFAULT 'Black,White'",
             "sizes": "TEXT NOT NULL DEFAULT 'S,M,L'",
+            "created_at": "TEXT",
         }.items():
             if column not in product_columns:
                 conn.execute(f"ALTER TABLE products ADD COLUMN {column} {definition}")
+        conn.execute("UPDATE products SET created_at = CURRENT_TIMESTAMP WHERE created_at IS NULL OR created_at = ''")
 
         conn.execute("""
             CREATE TABLE IF NOT EXISTS product_categories (
@@ -143,6 +146,14 @@ def init_db():
                 image_url TEXT NOT NULL,
                 sort_order INTEGER NOT NULL DEFAULT 0,
                 created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                FOREIGN KEY (product_id) REFERENCES products(id) ON DELETE CASCADE
+            )
+        """)
+
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS product_search_counts (
+                product_id INTEGER PRIMARY KEY,
+                search_count INTEGER NOT NULL DEFAULT 0,
                 FOREIGN KEY (product_id) REFERENCES products(id) ON DELETE CASCADE
             )
         """)
@@ -532,8 +543,10 @@ def _attach_product_images(conn, product):
         "SELECT id, image_url FROM product_images WHERE product_id = ? ORDER BY sort_order, id",
         (product["id"],),
     ).fetchall()
-    if not stored_names:
-        stored_names = [row["image_url"] for row in table_rows]
+    # Keep both the legacy CSV and normalized image records. Older product
+    # rows can retain stale photo names while the actual image lives in the
+    # product_images table.
+    stored_names.extend(row["image_url"] for row in table_rows)
     images = []
     for name in stored_names:
         image_url = _resolve_product_image(name)
@@ -560,7 +573,7 @@ def get_all_products(search="", category=""):
             SELECT id, name, price, description AS desc,
                    categories, photos, category AS legacy_category, stock,
                    (SELECT AVG(r.rating) FROM product_reviews r WHERE r.product_id = products.id) AS rating,
-                   colors, sizes
+                   colors, sizes, created_at
             FROM products
             ORDER BY id
         """).fetchall()
@@ -598,13 +611,53 @@ def get_all_products(search="", category=""):
         return products
 
 
+def record_product_searches(product_ids):
+    """Count each product once whenever it appears in a search result."""
+    ids = sorted({int(product_id) for product_id in product_ids})
+    if not ids:
+        return
+    with get_connection() as conn:
+        conn.executemany("""
+            INSERT INTO product_search_counts (product_id, search_count)
+            VALUES (?, 1)
+            ON CONFLICT(product_id) DO UPDATE SET search_count = search_count + 1
+        """, [(product_id,) for product_id in ids])
+
+
+def get_product_search_counts():
+    with get_connection() as conn:
+        return {row["product_id"]: row["search_count"] for row in conn.execute(
+            "SELECT product_id, search_count FROM product_search_counts"
+        ).fetchall()}
+
+
+def get_top_ordered_products(limit=4):
+    """Return products ranked by the number of non-cancelled orders they appear in."""
+    with get_connection() as conn:
+        rows = conn.execute("""
+            SELECT p.id, p.name, p.price, p.description AS desc,
+                   p.categories, p.photos, p.category AS legacy_category, p.stock,
+                   (SELECT AVG(r.rating) FROM product_reviews r WHERE r.product_id = p.id) AS rating,
+                   p.colors, p.sizes,
+                   COUNT(DISTINCT CASE WHEN o.status != 'cancelled' THEN o.id END) AS order_count
+            FROM products p
+            LEFT JOIN order_items i ON i.product_id = p.id
+            LEFT JOIN orders o ON o.id = i.order_id
+            GROUP BY p.id
+            HAVING order_count > 0
+            ORDER BY order_count DESC, p.id ASC
+            LIMIT ?
+        """, (max(0, min(int(limit), 4)),)).fetchall()
+        return [_attach_product_images(conn, dict(row)) for row in rows]
+
+
 def get_product_by_id(product_id):
     with get_connection() as conn:
         row = conn.execute("""
             SELECT id, name, price, description AS desc,
                    categories, photos, category AS legacy_category, stock,
                    (SELECT AVG(r.rating) FROM product_reviews r WHERE r.product_id = products.id) AS rating,
-                   colors, sizes
+                   colors, sizes, created_at
             FROM products WHERE id = ?
         """, (product_id,)).fetchone()
         return _attach_product_images(conn, dict(row)) if row else None
@@ -1125,8 +1178,8 @@ def add_product(name, price, description="", *, photos="", category="", categori
     with get_connection() as conn:
         cursor = conn.execute("""
             INSERT INTO products
-                (name, price, description, categories, photos, category, stock, rating, colors, sizes)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                (name, price, description, categories, photos, category, stock, rating, colors, sizes, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
         """, (name.strip(), price, description, category_text, photos_text, category_text, stock, rating, colors, sizes))
         product_id = cursor.lastrowid
         conn.executemany(
