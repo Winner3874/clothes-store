@@ -13,7 +13,7 @@
     </style>
 {% include "_scroll_restore_head.html" %}</head>
 <body class="storefront">
-<nav class="navbar navbar-dark bg-dark store-nav"><div class="container"><a class="navbar-brand" href="{{ url_for('index') }}">StyleLab</a><a class="nav-link text-white" href="{{ url_for('cart') }}">&#22238;&#36023;&#29289;&#36554;</a></div></nav>
+<nav class="navbar navbar-dark bg-dark store-nav"><div class="container"><a class="navbar-brand" href="{{ url_for('index') }}"><span class="brand-mark">S</span> StyleLab</a><div class="d-flex align-items-center gap-3 nav-actions">{% if current_user %}<a class="bag-link" href="{{ url_for('cart') }}" aria-label="&#36092;&#29289;&#36554;" title="&#36092;&#29289;&#36554;"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 4h2l2.1 10.1a2 2 0 0 0 2 1.6h8.5a2 2 0 0 0 1.9-1.4L21 8H6"/><circle cx="10" cy="20" r="1.25"/><circle cx="18" cy="20" r="1.25"/></svg><span class="cart-count">{{ cart_count }}</span></a>{% include "_notification_bell.html" %}<details class="account-menu"><summary><span class="account-avatar" aria-hidden="true" data-fallback="{{ current_user.name[:1] }}">{% if current_user.avatar_url %}<img src="{{ current_user.avatar_url }}" alt="" onerror="this.style.display='none'">{% endif %}</span><span class="account-name">{{ current_user.name }}</span>{% if current_user.role == 'admin' %}<span class="seller-pill">&#36067;&#23478;</span>{% endif %}</summary><div class="account-dropdown"><a href="{{ url_for('profile') }}">&#20491;&#20154;&#36039;&#26009;</a><a href="{{ url_for('favorites') }}">&#25105;&#30340;&#25910;&#34255;</a><a href="{{ url_for('my_reviews') }}">&#25105;&#30340;&#35413;&#35542;</a><a href="{{ url_for('order_history') }}">&#36092;&#36023;&#32000;&#37636;</a><a href="{{ url_for('change_password') }}">&#26356;&#25913;&#23494;&#30908;</a><form action="{{ url_for('logout') }}" method="post"><button type="submit">&#30331;&#20986;</button></form>{% if current_user.role == 'admin' %}<a href="{{ url_for('seller_dashboard') }}">&#36067;&#23478;&#31649;&#29702;</a>{% endif %}</div></details>{% else %}<a class="nav-login" href="{{ url_for('login') }}">&#30331;&#20837;</a><a class="nav-join" href="{{ url_for('register') }}">&#35387;&#20874;</a>{% endif %}</div></div></nav>
 <main class="container py-4" style="max-width: 900px">
     <p class="eyebrow">CHECKOUT</p><h1 class="h3 mb-4">&#36984;&#25799;&#36865;&#36008;&#33287;&#20184;&#27454;&#26041;&#24335;</h1>
     {% with messages = get_flashed_messages(with_categories=true) %}{% for category, message in messages %}<div class="alert alert-{{ category }}" role="status" data-checkout-category="{{ category }}">{{ message }}</div>{% endfor %}{% endwith %}
@@ -22,25 +22,12 @@
             <h2 class="h5 mb-3">&#25910;&#20214;&#20154;&#36039;&#26009;</h2>
             <div class="row g-3">
 <div class="col-md-6"><label class="form-label" for="recipient-name">&#25910;&#20214;&#20154;&#22995;&#21517;</label><input class="form-control" id="recipient-name" name="recipient_name" autocomplete="name" required aria-describedby="recipient-name-error"><div class="checkout-inline-error" id="recipient-name-error" data-error-for="recipient_name" data-message="&#35531;&#22635;&#23531;&#25910;&#20214;&#20154;&#22995;&#21517;&#12290;"></div></div>
-<div class="col-md-6"><label class="form-label" for="recipient-phone">&#32879;&#32097;&#25163;&#27231;</label><input class="form-control" id="recipient-phone" name="recipient_phone" type="tel" inputmode="numeric" autocomplete="tel" pattern="09[0-9]{8}" minlength="10" maxlength="10" title="&#35531;&#36664;&#20837; 09 &#38283;&#38957;&#30340; 10 &#20301;&#25976;&#23383;" placeholder="0912345678" required aria-describedby="recipient-phone-error"><div class="checkout-inline-error" id="recipient-phone-error" data-error-for="recipient_phone" data-message="&#35531;&#36664;&#20837; 09 &#38283;&#38957;&#30340; 10 &#20301;&#25976;&#23383;&#12290;"></div></div>
+<div class="col-md-6"><label class="form-label" for="recipient-phone">&#32879;&#32097;&#25163;&#27231;</label><input class="form-control" id="recipient-phone" name="recipient_phone" type="tel" inputmode="numeric" autocomplete="tel" pattern="09[0-9]{8}" minlength="10" maxlength="10" title="&#35531;&#36664;&#20837; 09 &#38283;&#38957;&#30340; 10 &#20301;&#25976;&#23383;" required aria-describedby="recipient-phone-error"><div class="checkout-inline-error" id="recipient-phone-error" data-error-for="recipient_phone" data-message="&#35531;&#36664;&#20837; 09 &#38283;&#38957;&#30340; 10 &#20301;&#25976;&#23383;&#12290;"></div></div>
             </div>
         </div></section>
         <section class="card shadow-sm mb-4"><div class="card-body p-4">
-            <h2 class="h5 mb-3">&#25910;&#36008;&#26041;&#24335;</h2>
-            <div class="d-flex flex-wrap gap-3 mb-3">
-                <label class="form-check"><input class="form-check-input" type="radio" name="shipping_method" value="711" required><span class="form-check-label">7-ELEVEN &#36229;&#21830;&#21462;&#36008;</span></label>
-                <label class="form-check"><input class="form-check-input" type="radio" name="shipping_method" value="family"><span class="form-check-label">&#20840;&#23478; FamilyMart &#21462;&#36008;</span></label>
-                <label class="form-check"><input class="form-check-input" type="radio" name="shipping_method" value="delivery"><span class="form-check-label">&#23429;&#37197;&#36865;</span></label>
-            </div>
-            <div class="checkout-inline-error" data-error-for="shipping_method" data-message="&#35531;&#36984;&#25799;&#25910;&#36008;&#26041;&#24335;&#12290;"></div>
-            <div class="alert alert-info py-2 small">選擇超商取貨後，請開啟門市地圖，依縣市、地區挑選可取貨的實際門市。</div>
-            <div id="pickup-fields" class="row g-3" hidden>
-                <div class="col-md-6"><label class="form-label" for="shipping-location">取貨門市</label><input class="form-control" id="shipping-location" name="shipping_location" value="{{ selected_store.location if selected_store else '' }}" autocomplete="off" readonly></div>
-                <div class="col-md-6"><label class="form-label" for="pickup-address">門市地址</label><input class="form-control" id="pickup-address" name="shipping_address" value="{{ selected_store.address if selected_store else '' }}" autocomplete="street-address" readonly></div>
-                <div class="col-12"><button class="btn btn-outline-success" type="button" data-store-map>從地圖選擇門市</button></div>
-                <div class="checkout-inline-error" data-error-for="pickup" data-message="&#35531;&#20351;&#29992;&#38272;&#24066;&#22320;&#22294;&#36984;&#25799;&#21462;&#36008;&#38272;&#24066;&#12290;"></div>
-            </div>
-            <div id="delivery-fields" class="mt-3" hidden><label class="form-label" for="delivery-address">&#23429;&#22320;&#22336;</label><textarea class="form-control" id="delivery-address" name="shipping_address" rows="2" autocomplete="street-address" aria-describedby="delivery-address-error"></textarea><div class="checkout-inline-error" id="delivery-address-error" data-error-for="delivery_address" data-message="&#35531;&#22635;&#23531;&#23429;&#37197;&#22320;&#22336;&#12290;"></div></div>
+            <input type="hidden" name="shipping_method" value="delivery">
+            <div><label class="form-label" for="delivery-address">&#22320;&#22336;</label><textarea class="form-control" id="delivery-address" name="shipping_address" rows="2" autocomplete="street-address" required aria-describedby="delivery-address-error"></textarea><div class="checkout-inline-error" id="delivery-address-error" data-error-for="delivery_address" data-message="&#35531;&#22635;&#23531;&#23429;&#37197;&#22320;&#22336;&#12290;"></div></div>
         </div></section>
         <section class="card shadow-sm mb-4"><div class="card-body p-4">
             <h2 class="h5 mb-3">&#20184;&#27454;&#26041;&#24335;</h2>
@@ -61,13 +48,7 @@
 </main>
 
 <script>
-const shippingRadios = document.querySelectorAll('input[name="shipping_method"]');
-const pickupFields = document.getElementById("pickup-fields");
-const deliveryFields = document.getElementById("delivery-fields");
-const pickupLocation = document.getElementById("shipping-location");
-const pickupAddress = document.getElementById("pickup-address");
 const deliveryAddress = document.getElementById("delivery-address");
-const selectedStoreMethod = {{ (selected_store.method if selected_store else '')|tojson }};
 const checkoutForm = document.querySelector("[data-confirm-checkout]");
 function clearInlineError(key) {
     const node = document.querySelector(`[data-error-for="${key}"]`);
@@ -77,8 +58,6 @@ function clearInlineError(key) {
     const selectors = {
         recipient_name: "#recipient-name",
         recipient_phone: "#recipient-phone",
-        shipping_method: 'input[name="shipping_method"]',
-        pickup: "#shipping-location, #pickup-address, [data-store-map]",
         delivery_address: "#delivery-address",
         payment_method: 'input[name="payment_method"]'
     };
@@ -106,7 +85,6 @@ checkoutForm.addEventListener("submit", event => {
     document.querySelectorAll("[data-error-for]").forEach(node => clearInlineError(node.dataset.errorFor));
     const recipientName = document.getElementById("recipient-name");
     const recipientPhone = document.getElementById("recipient-phone");
-    const method = document.querySelector('input[name="shipping_method"]:checked')?.value;
     const payment = document.querySelector('input[name="payment_method"]:checked');
     if (!recipientName.value.trim()) {
         event.preventDefault();
@@ -114,13 +92,7 @@ checkoutForm.addEventListener("submit", event => {
     } else if (!/^09\d{8}$/.test(recipientPhone.value.trim())) {
         event.preventDefault();
         showInlineError("recipient_phone", [recipientPhone]);
-    } else if (!method) {
-        event.preventDefault();
-        showInlineError("shipping_method", [...document.querySelectorAll('input[name="shipping_method"]')]);
-    } else if ((method === "711" || method === "family") && (!pickupLocation.value.trim() || !pickupAddress.value.trim())) {
-        event.preventDefault();
-        showInlineError("pickup", [pickupLocation, pickupAddress, document.querySelector("[data-store-map]")]);
-    } else if (method === "delivery" && !deliveryAddress.value.trim()) {
+    } else if (!deliveryAddress.value.trim()) {
         event.preventDefault();
         showInlineError("delivery_address", [deliveryAddress]);
     } else if (!payment) {
@@ -131,26 +103,13 @@ checkoutForm.addEventListener("submit", event => {
 document.getElementById("recipient-name").addEventListener("input", () => clearInlineError("recipient_name"));
 document.getElementById("recipient-phone").addEventListener("input", () => clearInlineError("recipient_phone"));
 deliveryAddress.addEventListener("input", () => clearInlineError("delivery_address"));
-shippingRadios.forEach(radio => radio.addEventListener("change", () => {
-    clearInlineError("shipping_method");
-    clearInlineError("pickup");
-}));
 document.querySelectorAll('input[name="payment_method"]').forEach(radio => radio.addEventListener("change", () => clearInlineError("payment_method")));
 const serverNotice = document.querySelector('[data-checkout-category="checkout_validation"]');
 if (serverNotice) {
-    let key = serverNotice.textContent.trim();
-    if (key.startsWith("pickup_")) {
-        const method = key.slice("pickup_".length);
-        const selectedRadio = document.querySelector(`input[name="shipping_method"][value="${method}"]`);
-        if (selectedRadio) selectedRadio.checked = true;
-        updateShippingFields();
-        key = "pickup";
-    }
+    const key = serverNotice.textContent.trim();
     const fields = {
         recipient_name: [document.getElementById("recipient-name")],
         recipient_phone: [document.getElementById("recipient-phone")],
-        shipping_method: [...document.querySelectorAll('input[name="shipping_method"]')],
-        pickup: [pickupLocation, pickupAddress, document.querySelector("[data-store-map]")],
         delivery_address: [deliveryAddress],
         payment_method: [...document.querySelectorAll('input[name="payment_method"]')]
     };
@@ -159,54 +118,6 @@ if (serverNotice) {
         showInlineError(key, fields[key]);
     }
 }
-function updateShippingFields() {
-    const method = document.querySelector('input[name="shipping_method"]:checked')?.value;
-    const pickup = method === "711" || method === "family";
-    pickupFields.hidden = !pickup;
-    deliveryFields.hidden = method !== "delivery";
-    pickupLocation.required = pickup;
-    pickupAddress.required = pickup;
-    deliveryAddress.required = method === "delivery";
-    pickupLocation.disabled = !pickup;
-    pickupAddress.disabled = !pickup;
-    deliveryAddress.disabled = method !== "delivery";
-}
-shippingRadios.forEach(radio => radio.addEventListener("change", updateShippingFields));
-if (selectedStoreMethod) {
-    const selectedRadio = document.querySelector(`input[name="shipping_method"][value="${selectedStoreMethod}"]`);
-    if (selectedRadio) selectedRadio.checked = true;
-}
-document.querySelector("[data-store-map]").addEventListener("click", () => {
-    const method = document.querySelector('input[name="shipping_method"]:checked')?.value;
-    if (method !== "711" && method !== "family") {
-        alert("請先選擇 7-ELEVEN 或全家取貨。");
-        return;
-    }
-    const saved = Object.fromEntries(new FormData(document.querySelector("[data-confirm-checkout]")).entries());
-    sessionStorage.setItem("checkout-draft", JSON.stringify(saved));
-    const mapForm = document.createElement("form");
-    mapForm.method = "post";
-    mapForm.action = {{ url_for('checkout_store_map')|tojson }};
-    const methodInput = document.createElement("input");
-    methodInput.type = "hidden";
-    methodInput.name = "shipping_method";
-    methodInput.value = method;
-    mapForm.append(methodInput);
-    document.body.append(mapForm);
-    mapForm.submit();
-});
-try {
-    const draft = JSON.parse(sessionStorage.getItem("checkout-draft") || "null");
-    if (draft) {
-        for (const [name, value] of Object.entries(draft)) {
-            const field = document.querySelector(`[name="${CSS.escape(name)}"]`);
-            if (field && (field.type === "radio" || field.type === "checkbox")) field.checked = field.value === value;
-            else if (field) field.value = value;
-        }
-        sessionStorage.removeItem("checkout-draft");
-    }
-} catch (_) { sessionStorage.removeItem("checkout-draft"); }
-updateShippingFields();
 </script>
 <script src="{{ url_for('static', filename='js/main.js', v=30) }}"></script>
 </body>

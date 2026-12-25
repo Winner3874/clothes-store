@@ -2,6 +2,17 @@
     const formatPrice = (amount) => new Intl.NumberFormat("zh-TW").format(amount);
 
     const initializeInteractions = () => {
+        document.querySelectorAll("[data-notification-preferences]").forEach((form) => {
+            const checkbox = form.querySelector('input[name="email_notifications"]');
+            if (!checkbox || checkbox.disabled || form.dataset.bound) return;
+            form.dataset.bound = "true";
+            checkbox.addEventListener("change", () => {
+                const action = form.querySelector('input[name="action"]');
+                if (action) action.value = "notification_preferences";
+                form.requestSubmit();
+            });
+        });
+
         document.querySelectorAll(".notification-menu[data-read-all-url]").forEach((menu) => {
             if (menu.dataset.readAllBound) return;
             menu.dataset.readAllBound = "true";
@@ -280,7 +291,7 @@
             form.dataset.saving = "true";
             fetch(form.action, {method:"POST", body:new FormData(form), headers:{"X-Requested-With":"XMLHttpRequest"}, credentials:"same-origin"})
                 .then((response) => { if (!response.ok) throw new Error("Like update failed"); return response.json(); })
-                .then((data) => { button.innerHTML = `${data.added ? "\u2665" : "\u2661"} \u8b9a ${data.like_count}`; })
+                .then((data) => { button.textContent = `${data.added ? "\u2665" : "\u2661"} \u8b9a ${data.like_count}`; })
                 .catch(() => {})
                 .finally(() => { form.dataset.saving = "false"; });
             return;

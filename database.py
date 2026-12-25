@@ -1,5 +1,7 @@
 
+import os
 import sqlite3
+import time
 from difflib import SequenceMatcher
 from pathlib import Path
 
@@ -9,7 +11,12 @@ except ImportError:
     lazy_pinyin = None
 
 # 資料庫檔案放在目前專案的根目錄
-DB_PATH = Path(__file__).resolve().parent / "store.db"
+DB_PATH = Path(
+    os.environ.get(
+        "SQLITE_DB_PATH",
+        str(Path(__file__).resolve().parent / "store.db"),
+    )
+).expanduser().resolve()
 
 
 # 第一次建立資料庫時使用的範例商品
@@ -22,13 +29,24 @@ INITIAL_PRODUCTS = [
 
 
 def get_connection():
-    conn = sqlite3.connect(DB_PATH)
+    # SQLite has a single writer. Wait briefly for short transactions rather
+    # than failing immediately when concurrent requests are writing.
+    conn = sqlite3.connect(DB_PATH, timeout=30)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys = ON")
+    conn.execute("PRAGMA busy_timeout = 30000")
     return conn
 
 
 def init_db():
+    DB_PATH.parent.mkdir(parents=True, exist_ok=True)
+    # WAL keeps readers available while a writer commits. Writers still need
+    # short serialized transactions; WAL alone does not prevent write races.
+    with sqlite3.connect(DB_PATH, timeout=30) as journal_conn:
+        journal_conn.execute("PRAGMA busy_timeout = 30000")
+        journal_conn.execute("PRAGMA journal_mode = WAL")
+        journal_conn.execute("PRAGMA synchronous = NORMAL")
+
     """建立商品資料表，並在資料表為空時加入範例商品。"""
     # Older databases declared rating NOT NULL. Rebuild only that table so a
     # blank rating can be stored as SQL NULL while preserving product IDs and
@@ -127,6 +145,13 @@ def init_db():
             )
         """)
         conn.execute("CREATE TABLE IF NOT EXISTS schema_migrations (version TEXT PRIMARY KEY)")
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS login_attempts (
+                attempt_key TEXT PRIMARY KEY,
+                attempts INTEGER NOT NULL,
+                window_started REAL NOT NULL
+            )
+        """)
         product_columns = {row["name"] for row in conn.execute("PRAGMA table_info(products)")}
         if "details" in product_columns:
             conn.execute("""
@@ -210,6 +235,7 @@ def init_db():
             conn.execute("ALTER TABLE users ADD COLUMN google_sub TEXT")
         if "email_notifications" not in user_columns:
             conn.execute("ALTER TABLE users ADD COLUMN email_notifications INTEGER NOT NULL DEFAULT 0")
+        conn.execute("UPDATE users SET email_notifications = 0 WHERE email IS NULL OR trim(email) = ''")
         conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS users_google_sub_unique ON users(google_sub) WHERE google_sub IS NOT NULL")
 
         conn.execute("""
@@ -722,30 +748,6 @@ def create_google_user(name, username, email, google_sub, password_hash):
         return cursor.lastrowid
 
 
-def create_or_link_google_user(name, email, google_sub, password_hash):
-    """Find an existing Google member, link a verified email, or create a member."""
-    email = email.strip().lower()
-    with get_connection() as conn:
-        row = conn.execute("SELECT id, name, username, email, role FROM users WHERE google_sub = ?", (google_sub,)).fetchone()
-        if row:
-            return dict(row)
-        row = conn.execute("SELECT id, name, username, email, role FROM users WHERE email = ? COLLATE NOCASE", (email,)).fetchone()
-        if row:
-            conn.execute("UPDATE users SET google_sub = ? WHERE id = ?", (google_sub, row["id"]))
-            return dict(row)
-        base = "".join(ch for ch in email.split("@", 1)[0] if ch.isalnum() or ch in "_-")[:32] or "member"
-        username, suffix = base, 1
-        while conn.execute("SELECT 1 FROM users WHERE username = ? COLLATE NOCASE", (username,)).fetchone():
-            suffix += 1
-            username = f"{base[:35]}{suffix}"
-        cursor = conn.execute(
-            "INSERT INTO users (name, username, email, password_hash, google_sub) VALUES (?, ?, ?, ?, ?)",
-            (name.strip()[:80] or username, username, email, password_hash, google_sub),
-        )
-        row = conn.execute("SELECT id, name, username, email, role FROM users WHERE id = ?", (cursor.lastrowid,)).fetchone()
-        return dict(row)
-
-
 def get_user_by_id(user_id):
     with get_connection() as conn:
         row = conn.execute(
@@ -761,8 +763,23 @@ def update_user_avatar(user_id, avatar_url):
 
 def update_user_email_notifications(user_id, enabled):
     with get_connection() as conn:
-        conn.execute("UPDATE users SET email_notifications = ? WHERE id = ? AND google_sub IS NOT NULL",
+        conn.execute("UPDATE users SET email_notifications = ? WHERE id = ? AND email IS NOT NULL AND email != ''",
                      (1 if enabled else 0, user_id))
+
+
+def update_user_profile(user_id, name, username, email):
+    normalized_email = email.strip().lower() if isinstance(email, str) and email.strip() else None
+    with get_connection() as conn:
+        conn.execute("""
+            UPDATE users
+            SET name = ?, username = ?,
+                email = CASE WHEN google_sub IS NULL THEN ? ELSE email END,
+                email_notifications = CASE
+                    WHEN google_sub IS NULL AND ? IS NULL THEN 0
+                    ELSE email_notifications
+                END
+            WHERE id = ?
+        """, (name.strip(), username.strip(), normalized_email, normalized_email, user_id))
 
 
 def set_user_role(user_id, role):
@@ -783,6 +800,47 @@ def update_user_password(user_id, password_hash):
         conn.execute("UPDATE users SET password_hash = ? WHERE id = ?", (password_hash, user_id))
 
 
+
+
+def login_attempts_remaining_window(attempt_key, window_seconds=900):
+    now = time.time()
+    with get_connection() as conn:
+        row = conn.execute(
+            "SELECT attempts, window_started FROM login_attempts WHERE attempt_key = ?",
+            (attempt_key,),
+        ).fetchone()
+        if not row or now - row["window_started"] >= window_seconds:
+            conn.execute("DELETE FROM login_attempts WHERE attempt_key = ?", (attempt_key,))
+            return 0
+        return row["attempts"]
+
+
+def record_failed_login(attempt_key, window_seconds=900):
+    now = time.time()
+    with get_connection() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        row = conn.execute(
+            "SELECT attempts, window_started FROM login_attempts WHERE attempt_key = ?",
+            (attempt_key,),
+        ).fetchone()
+        if not row or now - row["window_started"] >= window_seconds:
+            conn.execute(
+                "INSERT INTO login_attempts (attempt_key, attempts, window_started) VALUES (?, 1, ?) "
+                "ON CONFLICT(attempt_key) DO UPDATE SET attempts = 1, window_started = excluded.window_started",
+                (attempt_key, now),
+            )
+        else:
+            conn.execute(
+                "UPDATE login_attempts SET attempts = attempts + 1 WHERE attempt_key = ?",
+                (attempt_key,),
+            )
+        conn.execute("DELETE FROM login_attempts WHERE window_started < ?", (now - window_seconds,))
+
+
+def clear_login_attempts(attempt_key):
+    with get_connection() as conn:
+        conn.execute("DELETE FROM login_attempts WHERE attempt_key = ?", (attempt_key,))
+
 def get_favorite_product_ids(user_id):
     with get_connection() as conn:
         rows = conn.execute(
@@ -793,6 +851,7 @@ def get_favorite_product_ids(user_id):
 
 def toggle_favorite(user_id, product_id):
     with get_connection() as conn:
+        conn.execute("BEGIN IMMEDIATE")
         existing = conn.execute(
             "SELECT 1 FROM favorites WHERE user_id = ? AND product_id = ?",
             (user_id, product_id),
@@ -869,6 +928,7 @@ def get_product_review_by_id(review_id):
 
 def toggle_product_review_like(review_id, user_id):
     with get_connection() as conn:
+        conn.execute("BEGIN IMMEDIATE")
         exists = conn.execute("SELECT 1 FROM product_review_likes WHERE review_id = ? AND user_id = ?",
                               (review_id, user_id)).fetchone()
         if exists:
@@ -1001,6 +1061,8 @@ def get_admin_orders(status="", product="", user_query=""):
     with get_connection() as conn:
         query = """
             SELECT o.id, o.total, o.status, o.created_at, o.payment_method,
+                   o.shipping_method, o.shipping_location, o.shipping_address,
+                   o.recipient_name, o.recipient_phone,
                    u.name AS customer_name, u.username AS customer_username, u.email AS customer_email
             FROM orders o LEFT JOIN users u ON u.id = o.user_id
         """
@@ -1028,27 +1090,33 @@ def get_admin_orders(status="", product="", user_query=""):
 
 
 def update_admin_order_status(order_id, status):
-    allowed = {"pending", "paid", "shipped", "delivered", "cancelled"}
-    if status not in allowed:
-        raise ValueError("unsupported order status")
+    if status not in {"shipped", "delivered"}:
+        raise ValueError("Payment status is controlled by the verified payment callback")
     with get_connection() as conn:
         conn.execute("BEGIN IMMEDIATE")
         order = conn.execute("SELECT status FROM orders WHERE id = ?", (order_id,)).fetchone()
         if order is None:
             return None
         old_status = order["status"]
+        allowed_next = {"paid": "shipped", "shipped": "delivered"}
         if old_status == status:
             return old_status
-        conn.execute("UPDATE orders SET status = ? WHERE id = ?", (status, order_id))
-        if status in {"shipped", "delivered"}:
-            customer = conn.execute("SELECT user_id FROM orders WHERE id = ?", (order_id,)).fetchone()
-            if customer and customer["user_id"]:
-                if status == "shipped":
-                    title, message = "\u8a02\u55ae\u5df2\u51fa\u8ca8", f"\u4f60\u7684\u8a02\u55ae #{order_id} \u5df2\u51fa\u8ca8\u3002"
-                else:
-                    title, message = "\u8a02\u55ae\u5df2\u9001\u9054", f"\u4f60\u7684\u8a02\u55ae #{order_id} \u5df2\u9001\u9054\u3002"
-                conn.execute("INSERT INTO notifications (user_id, title, message, kind, link) VALUES (?, ?, ?, ?, ?)",
-                             (customer["user_id"], title, message, "delivery", "/orders"))
+        if allowed_next.get(old_status) != status:
+            raise ValueError("Order status cannot skip payment or shipping steps")
+        cursor = conn.execute(
+            "UPDATE orders SET status = ? WHERE id = ? AND status = ?",
+            (status, order_id, old_status),
+        )
+        if cursor.rowcount != 1:
+            raise ValueError("Order status changed while this update was being saved")
+        customer = conn.execute("SELECT user_id FROM orders WHERE id = ?", (order_id,)).fetchone()
+        if customer and customer["user_id"]:
+            if status == "shipped":
+                title, message = "\u8a02\u55ae\u5df2\u51fa\u8ca8", f"\u4f60\u7684\u8a02\u55ae #{order_id} \u5df2\u51fa\u8ca8\u3002"
+            else:
+                title, message = "\u8a02\u55ae\u5df2\u9001\u9054", f"\u4f60\u7684\u8a02\u55ae #{order_id} \u5df2\u9001\u9054\u3002"
+            conn.execute("INSERT INTO notifications (user_id, title, message, kind, link) VALUES (?, ?, ?, ?, ?)",
+                         (customer["user_id"], title, message, "delivery", "/orders"))
         return old_status
 
 
@@ -1085,7 +1153,7 @@ def add_notification(user_id, title, message, kind="general", link=""):
 def add_broadcast_notification(title, message):
     with get_connection() as conn:
         conn.execute("INSERT INTO notifications (user_id, title, message, kind, link) SELECT id, ?, ?, 'promotion', '/' FROM users WHERE role != 'admin'", (title, message))
-        return [dict(row) for row in conn.execute("SELECT email FROM users WHERE role != 'admin' AND google_sub IS NOT NULL AND email_notifications = 1 AND email IS NOT NULL")]
+        return [dict(row) for row in conn.execute("SELECT email FROM users WHERE role != 'admin' AND email_notifications = 1 AND email IS NOT NULL AND email != ''")]
 
 
 def mark_notification_read(notification_id, user_id):

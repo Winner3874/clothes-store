@@ -14,12 +14,24 @@ import urllib.request
 import urllib.error
 import smtplib
 from email.message import EmailMessage
-from datetime import datetime
+from datetime import datetime, timedelta
+from decimal import Decimal, InvalidOperation
 from functools import wraps
 from itsdangerous import BadSignature, SignatureExpired, URLSafeTimedSerializer
 
 from flask import Flask, Response, abort, flash, jsonify, redirect, render_template, request, send_from_directory, session, url_for
 from werkzeug.security import check_password_hash, generate_password_hash
+from werkzeug.middleware.proxy_fix import ProxyFix
+try:
+    from google.auth.exceptions import GoogleAuthError
+    from google.auth.transport.requests import Request as GoogleAuthRequest
+    from google.oauth2 import id_token as google_id_token
+except ImportError:
+    google_id_token = None
+    GoogleAuthRequest = None
+
+    class GoogleAuthError(Exception):
+        pass
 
 from database import (
     init_db,
@@ -34,7 +46,6 @@ from database import (
     get_order_details,
     create_user,
     get_user_by_username,
-    create_or_link_google_user,
     get_user_by_google_sub,
     get_user_by_email,
     create_google_user,
@@ -42,6 +53,10 @@ from database import (
     update_user_password,
     update_user_avatar,
     update_user_email_notifications,
+    update_user_profile,
+    login_attempts_remaining_window,
+    record_failed_login,
+    clear_login_attempts,
     get_order_notification_recipient,
     get_user_by_id,
     get_favorite_product_ids,
@@ -105,6 +120,7 @@ def load_local_env():
 
 load_local_env()
 app = Flask(__name__)
+app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1, x_proto=1, x_host=1)
 
 
 def send_notification_email(recipient, title, message, link="/"):
@@ -123,14 +139,71 @@ def send_notification_email(recipient, title, message, link="/"):
             smtp.login(sender, app_password)
             smtp.send_message(email)
         return True
-    except (OSError, smtplib.SMTPException) as exc:
-        app.logger.warning("Could not send notification email: %s", exc)
+    except (OSError, smtplib.SMTPException, ValueError):
+        app.logger.warning("Could not send notification email")
         return False
 
-app.secret_key = os.environ.get(
-    "FLASK_SECRET_KEY",
-    "dev-only-change-this-secret-key"
+app.secret_key = os.environ.get("FLASK_SECRET_KEY", "").strip()
+if not app.secret_key:
+    raise RuntimeError("FLASK_SECRET_KEY must be set in the environment or .env file")
+app.config.update(
+    SESSION_COOKIE_HTTPONLY=True,
+    SESSION_COOKIE_SAMESITE="Lax",
+    SESSION_COOKIE_SECURE=os.environ.get(
+        "SESSION_COOKIE_SECURE",
+        "true" if os.environ.get("APP_ENV", "development").lower() == "production" else "false",
+    ).lower() in {"1", "true", "yes"},
+    MAX_CONTENT_LENGTH=8 * 1024 * 1024,
+    PERMANENT_SESSION_LIFETIME=timedelta(hours=12),
 )
+DUMMY_PASSWORD_HASH = generate_password_hash(secrets.token_urlsafe(32))
+
+
+def establish_user_session(user_id):
+    cart = session.get("cart")
+    session.clear()
+    if isinstance(cart, dict):
+        session["cart"] = cart
+    session["user_id"] = user_id
+    session.permanent = True
+
+
+def safe_local_redirect(target, default="/"):
+    if not target or "\\" in target:
+        return default
+    parsed = urllib.parse.urlsplit(target)
+    if parsed.scheme or parsed.netloc or not parsed.path.startswith("/") or parsed.path.startswith("//"):
+        return default
+    return target
+
+
+@app.after_request
+def add_security_headers(response):
+    response.headers.setdefault("X-Content-Type-Options", "nosniff")
+    response.headers.setdefault("X-Frame-Options", "DENY")
+    response.headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
+    response.headers.setdefault("Content-Security-Policy", "frame-ancestors 'none'; object-src 'none'; base-uri 'self'")
+    if os.environ.get("APP_ENV", "development").lower() == "production":
+        response.headers.setdefault("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
+    return response
+
+
+@app.before_request
+def protect_state_changing_requests():
+    if request.method not in {"POST", "PUT", "PATCH", "DELETE"}:
+        return
+    if request.endpoint in {"ecpay_notify", "ecpay_result"}:
+        return
+    origin = request.headers.get("Origin")
+    if origin:
+        parsed = urllib.parse.urlsplit(origin)
+    else:
+        referer = request.headers.get("Referer", "")
+        parsed = urllib.parse.urlsplit(referer) if referer else None
+    if (parsed is None or parsed.netloc.casefold() != request.host.casefold()
+            or parsed.scheme not in {"http", "https"}
+            or (request.is_secure and parsed.scheme != "https")):
+        abort(400, description="Cross-origin form submission rejected")
 
 
 def line_pay_request(path, body):
@@ -140,6 +213,8 @@ def line_pay_request(path, body):
     if not channel_id or not channel_secret:
         raise RuntimeError("尚未設定 LINE_PAY_CHANNEL_ID / LINE_PAY_CHANNEL_SECRET")
     base_url = os.environ.get("LINE_PAY_API_BASE", "https://sandbox-api-pay.line.me").rstrip("/")
+    if urllib.parse.urlsplit(base_url).hostname not in {"api-pay.line.me", "sandbox-api-pay.line.me"}:
+        raise RuntimeError("LINE Pay API host is not an approved LINE Pay endpoint")
     nonce = str(uuid.uuid4())
     body_text = json.dumps(body, ensure_ascii=False, separators=(",", ":"))
     message = channel_secret + path + body_text + nonce
@@ -556,7 +631,7 @@ def register():
             except sqlite3.IntegrityError:
                 flash("\u4f7f\u7528\u8005\u540d\u7a31\u6216\u96fb\u5b50\u90f5\u4ef6\u5df2\u88ab\u4f7f\u7528\u3002", "warning")
             else:
-                session["user_id"] = user_id
+                establish_user_session(user_id)
                 flash("註冊成功，歡迎加入！", "success")
                 return redirect(url_for("index"))
     return render_template("auth.html", mode="register")
@@ -565,19 +640,25 @@ def register():
 @app.route("/login", methods=["GET", "POST"])
 def login():
     next_url = request.form.get("next", "") if request.method == "POST" else request.args.get("next", "")
-    parsed_next = urllib.parse.urlsplit(next_url)
-    if not next_url.startswith("/") or next_url.startswith("//") or parsed_next.netloc or parsed_next.scheme:
-        next_url = ""
+    next_url = safe_local_redirect(next_url, "")
     if request.method == "POST":
         username = request.form.get("username", "").strip()
         password = request.form.get("password", "")
-        user = get_user_by_username(username)
-        if user is None or not check_password_hash(user["password_hash"], password):
-            flash("\u4f7f\u7528\u8005\u540d\u7a31\u6216\u5bc6\u78bc\u4e0d\u6b63\u78ba\u3002", "danger")
+        attempt_key = hashlib.sha256((request.remote_addr or "unknown").encode()).hexdigest()
+        if login_attempts_remaining_window(attempt_key) >= 10:
+            flash("\u767b\u5165\u5617\u8a66\u6b21\u6578\u904e\u591a\uff0c\u8acb 15 \u5206\u9418\u5f8c\u518d\u8a66\u3002", "warning")
         else:
-            session["user_id"] = user["id"]
-            flash(f"歡迎回來，{user['username']}！", "success")
-            return redirect(next_url or (url_for("seller_dashboard") if user.get("role") == "admin" else url_for("index")))
+            user = get_user_by_username(username)
+            password_hash = user["password_hash"] if user else DUMMY_PASSWORD_HASH
+            password_matches = len(password) <= 256 and check_password_hash(password_hash, password[:256])
+            if user is None or not password_matches:
+                record_failed_login(attempt_key)
+                flash("\u4f7f\u7528\u8005\u540d\u7a31\u6216\u5bc6\u78bc\u4e0d\u6b63\u78ba\u3002", "danger")
+            else:
+                clear_login_attempts(attempt_key)
+                establish_user_session(user["id"])
+                flash(f"\u6b61\u8fce\u56de\u4f86\uff0c{user['username']}\uff01", "success")
+                return redirect(next_url or (url_for("seller_dashboard") if user.get("role") == "admin" else url_for("index")))
     return render_template(
         "auth.html",
         mode="login",
@@ -588,18 +669,24 @@ def login():
 
 @app.get("/auth/google")
 def google_login():
+    if google_id_token is None:
+        flash("\u5b89\u88dd Google \u9a57\u8b49\u5957\u4ef6\u5f8c\u624d\u80fd\u4f7f\u7528 Google \u767b\u5165\u3002", "warning")
+        return redirect(url_for("login"))
     client_id = os.environ.get("GOOGLE_CLIENT_ID")
     if not client_id or not os.environ.get("GOOGLE_CLIENT_SECRET"):
         flash("Google 登入尚未設定，請管理者設定 GOOGLE_CLIENT_ID 與 GOOGLE_CLIENT_SECRET。", "warning")
         return redirect(url_for("login"))
     state = secrets.token_urlsafe(32)
+    nonce = secrets.token_urlsafe(32)
     session["google_oauth_state"] = state
+    session["google_oauth_nonce"] = nonce
     query = urllib.parse.urlencode({
         "client_id": client_id,
         "redirect_uri": url_for("google_callback", _external=True),
         "response_type": "code",
         "scope": "openid email profile",
         "state": state,
+        "nonce": nonce,
         "prompt": "select_account",
     })
     return redirect("https://accounts.google.com/o/oauth2/v2/auth?" + query)
@@ -608,6 +695,7 @@ def google_login():
 @app.get("/auth/google/callback")
 def google_callback():
     expected_state = session.pop("google_oauth_state", None)
+    expected_nonce = session.pop("google_oauth_nonce", None)
     if not expected_state or not secrets.compare_digest(expected_state, request.args.get("state", "")):
         flash("Google 登入驗證失敗，請重試。", "danger")
         return redirect(url_for("login"))
@@ -630,34 +718,36 @@ def google_callback():
         with urllib.request.urlopen(token_request, timeout=10) as response:
             token_data = json.loads(response.read())
         id_token = token_data.get("id_token")
+        if google_id_token is None:
+            raise RuntimeError("Google ID-token verification dependencies are unavailable")
         if not id_token:
             raise ValueError("Missing Google ID token")
-        with urllib.request.urlopen("https://oauth2.googleapis.com/tokeninfo?id_token=" + urllib.parse.quote(id_token), timeout=10) as response:
-            identity = json.loads(response.read())
+        identity = google_id_token.verify_oauth2_token(
+            id_token, GoogleAuthRequest(), os.environ["GOOGLE_CLIENT_ID"]
+        )
         if (identity.get("aud") != os.environ["GOOGLE_CLIENT_ID"]
                 or identity.get("iss") not in ("accounts.google.com", "https://accounts.google.com")
-                or identity.get("email_verified") != "true"
+                or int(identity.get("exp", 0)) <= int(datetime.now().timestamp())
+                or not expected_nonce or not secrets.compare_digest(expected_nonce, identity.get("nonce", ""))
+                or identity.get("email_verified") not in (True, "true")
                 or not identity.get("sub") or not identity.get("email")):
             raise ValueError("Invalid Google identity")
         user = get_user_by_google_sub(identity["sub"])
         if not user:
-            user = get_user_by_email(identity["email"])
-            if user:
-                user = create_or_link_google_user(
-                    identity.get("name", ""), identity["email"], identity["sub"],
-                    generate_password_hash(secrets.token_urlsafe(48)),
-                )
-            else:
-                session["pending_google_user"] = {
-                    "sub": identity["sub"], "email": identity["email"],
-                    "name": identity.get("name", "")
-                }
-                return redirect(url_for("google_register"))
-    except (KeyError, ValueError, urllib.error.URLError, TimeoutError, json.JSONDecodeError) as error:
+            existing_email_user = get_user_by_email(identity["email"])
+            if existing_email_user:
+                flash("\u6b64\u96fb\u5b50\u90f5\u4ef6\u5df2\u7531\u53e6\u4e00\u500b\u5e33\u865f\u4f7f\u7528\uff0c\u8acb\u5148\u767b\u5165\u539f\u5e33\u865f\u3002", "warning")
+                return redirect(url_for("login"))
+            session["pending_google_user"] = {
+                "sub": identity["sub"], "email": identity["email"],
+                "name": identity.get("name", "")
+            }
+            return redirect(url_for("google_register"))
+    except (KeyError, ValueError, RuntimeError, GoogleAuthError, urllib.error.URLError, TimeoutError, json.JSONDecodeError) as error:
         app.logger.warning("Google OAuth failed: %s", error)
         flash("Google 登入目前無法完成，請稍後再試。", "danger")
         return redirect(url_for("login"))
-    session["user_id"] = user["id"]
+    establish_user_session(user["id"])
     flash(f"登入成功，歡迎 {user['name']}！", "success")
     return redirect(url_for("seller_dashboard") if user.get("role") == "admin" else url_for("index"))
 
@@ -685,7 +775,7 @@ def google_register():
                 flash("這個使用者名稱已有人使用，請換一個。", "warning")
             else:
                 session.pop("pending_google_user", None)
-                session["user_id"] = user_id
+                establish_user_session(user_id)
                 flash(f"??????? {name}?", "success")
                 return redirect(url_for("index"))
     base = "".join(ch for ch in pending["email"].split("@", 1)[0] if ch.isalnum() or ch in "_-")[:40]
@@ -704,10 +794,30 @@ def google_register():
 def profile():
     user = get_current_user()
     if request.method == "POST":
-        if request.form.get("action") == "notification_preferences":
+        action = request.form.get("action")
+        if action == "notification_preferences":
             enabled = request.form.get("email_notifications") == "on"
             update_user_email_notifications(user["id"], enabled)
-            flash("Gmail notification preference saved.", "success")
+            flash("\u96fb\u5b50\u90f5\u4ef6\u901a\u77e5\u8a2d\u5b9a\u5df2\u66f4\u65b0\u3002", "success")
+            return redirect(url_for("profile"))
+        if action == "update_profile":
+            name = request.form.get("name", "").strip()
+            username = request.form.get("username", "").strip()
+            email = request.form.get("email", "").strip().lower() if not user.get("google_sub") else user.get("email")
+            if not name or len(name) > 80:
+                flash("\u59d3\u540d\u9577\u5ea6\u9700\u70ba 1 \u5230 80 \u500b\u5b57\u5143\u3002", "warning")
+            elif not username or len(username) > 40 or not username.replace("_", "").replace("-", "").isalnum():
+                flash("\u4f7f\u7528\u8005\u540d\u7a31\u683c\u5f0f\u4e0d\u6b63\u78ba\u3002", "warning")
+            elif email and (not re.fullmatch(r"[^@\s<>]+@[^@\s<>]+\.[^@\s<>]+", email) or len(email) > 254):
+                flash("\u8acb\u8f38\u5165\u6709\u6548\u7684\u96fb\u5b50\u90f5\u4ef6\u5730\u5740\u3002", "warning")
+            else:
+                try:
+                    update_user_profile(user["id"], name, username, email)
+                except sqlite3.IntegrityError:
+                    flash("\u9019\u500b\u4f7f\u7528\u8005\u540d\u7a31\u6216\u96fb\u5b50\u90f5\u4ef6\u5df2\u88ab\u4f7f\u7528\u3002", "warning")
+                else:
+                    flash("\u500b\u4eba\u8cc7\u6599\u5df2\u5132\u5b58\u3002", "success")
+                return redirect(url_for("profile"))
             return redirect(url_for("profile"))
         photo = request.files.get("avatar")
         extension = Path(photo.filename or "").suffix.lower()
@@ -1060,7 +1170,7 @@ def notifications():
 def notification_read(notification_id):
     user = get_current_user()
     mark_notification_read(notification_id, user["id"])
-    return redirect(request.form.get("return_to") or url_for("notifications"))
+    return redirect(safe_local_redirect(request.form.get("return_to", ""), url_for("notifications")))
 
 
 @app.get("/notifications/<int:notification_id>/open")
@@ -1071,7 +1181,7 @@ def notification_open(notification_id):
     if note is None:
         abort(404)
     mark_notification_read(notification_id, user["id"])
-    return redirect(note["link"] if note["link"].startswith("/") else url_for("notifications"))
+    return redirect(safe_local_redirect(note["link"], url_for("notifications")))
 
 
 @app.post("/notifications/<int:notification_id>/delete")
@@ -1148,11 +1258,9 @@ def add_to_cart(product_id):
         return redirect(url_for("cart"))
     cart[key] = min(existing + quantity, 99)
     session["cart"] = cart
-    return_to = request.args.get("return_to", "")
-    parsed_return = urllib.parse.urlsplit(return_to)
-    if (not return_to.startswith("/") or return_to.startswith("//")
-            or parsed_return.netloc or parsed_return.scheme):
-        return_to = url_for("product_detail", product_id=product_id)
+    return_to = safe_local_redirect(
+        request.args.get("return_to", ""), url_for("product_detail", product_id=product_id)
+    )
     try:
         scroll_y = max(0, min(int(request.form.get("scroll_y", "0")), 100000))
     except (TypeError, ValueError):
@@ -1339,6 +1447,9 @@ def checkout():
             if not merchant_id:
                 raise RuntimeError("請在 .env 設定 ECPAY_MERCHANT_ID")
             callback_base = os.environ.get("ECPAY_CALLBACK_BASE_URL", request.url_root.rstrip("/")).rstrip("/")
+            callback_parts = urllib.parse.urlsplit(callback_base)
+            if callback_parts.scheme != "https" or not callback_parts.netloc:
+                raise RuntimeError("ECPAY_CALLBACK_BASE_URL must be a public HTTPS URL")
             item_names = []
             for key, quantity in cart.items():
                 product_id = int(str(key).split("|", 1)[0])
@@ -1379,8 +1490,11 @@ def checkout():
         })
         transaction_id = info.get("transactionId")
         payment_url = (info.get("paymentUrl") or {}).get("web")
-        if not transaction_id or not payment_url:
-            raise RuntimeError("LINE Pay 回傳資料不完整，請稍後重試")
+        payment_host = urllib.parse.urlsplit(payment_url or "").hostname or ""
+        if (not transaction_id or not payment_url
+                or urllib.parse.urlsplit(payment_url).scheme != "https"
+                or not (payment_host == "line.me" or payment_host.endswith(".line.me"))):
+            raise RuntimeError("LINE Pay returned an invalid payment URL")
         if not set_line_transaction(order_id, transaction_id):
             raise RuntimeError("無法保存 LINE Pay 交易資料，請稍後重試")
         session.pop("cart", None)
@@ -1394,7 +1508,9 @@ def checkout():
 
 @app.post("/payment/ecpay/notify")
 def ecpay_notify():
-    data = request.form.to_dict()
+    if any(len(values) != 1 for _, values in request.form.lists()):
+        return "0|Duplicate callback fields", 400
+    data = request.form.to_dict(flat=True)
     try:
         valid = hmac.compare_digest(data.get("CheckMacValue", ""), ecpay_checksum(data))
     except RuntimeError:
@@ -1402,11 +1518,17 @@ def ecpay_notify():
     try:
         merchant_id = os.environ.get("ECPAY_MERCHANT_ID", "").strip()
         trade_no = data.get("MerchantTradeNo", "")
-        if not valid or data.get("MerchantID") != merchant_id or data.get("RtnCode") != "1":
-            return "0|驗證失敗", 400
+        if not valid or not merchant_id or data.get("MerchantID") != merchant_id:
+            return "0|Invalid payment notification", 400
+        if data.get("SimulatePaid") == "1":
+            return "1|OK"
+        if data.get("RtnCode") != "1":
+            return "1|OK"
         if not trade_no.startswith("SL") or not trade_no[2:].isdigit():
             return "0|訂單不存在", 400
         order_id = int(trade_no[2:])
+        if trade_no != f"SL{order_id:018d}":
+            return "0|Invalid order number", 400
         order = get_order_for_payment(order_id)
         if (not order or order["payment_method"] != "ecpay"
                 or int(data.get("TradeAmt", -1)) != order["total"]):
@@ -1428,6 +1550,8 @@ def ecpay_result(order_id):
     if not order or order["payment_method"] != "ecpay":
         flash("找不到這筆綠界訂單。", "warning")
         return redirect(url_for("index"))
+    if order.get("user_id") and (get_current_user() or {}).get("id") != order["user_id"]:
+        return redirect(url_for("login", next=url_for("order_history")))
     if order["status"] == "paid":
         return render_template("checkout_success.html", order=get_order_details(order_id))
     flash("付款結果正在確認中，請稍後查看購買紀錄。", "info")
@@ -1439,18 +1563,37 @@ def linepay_confirm():
     order_id = request.args.get("orderId", type=int)
     transaction_id = request.args.get("transactionId", type=str)
     order = get_order_for_payment(order_id) if order_id else None
-    if (not order or not transaction_id or order["line_transaction_id"] != transaction_id
+    if (not order or order["payment_method"] != "linepay" or not transaction_id
+            or order["line_transaction_id"] != transaction_id
             or not hmac.compare_digest(request.args.get("token", ""), linepay_callback_token(order_id))):
         flash("找不到這筆 LINE Pay 付款資料。", "warning")
         return redirect(url_for("index"))
     if order["status"] == "paid":
+        if order.get("user_id") and (get_current_user() or {}).get("id") != order["user_id"]:
+            return redirect(url_for("login", next=url_for("order_history")))
         return render_template("checkout_success.html", order=get_order_details(order_id))
     try:
-        line_pay_request(f"/v3/payments/{urllib.parse.quote(transaction_id, safe='')}/confirm", {"amount": order["total"], "currency": "TWD"})
+        confirmed = line_pay_request(
+            f"/v3/payments/{urllib.parse.quote(transaction_id, safe='')}/confirm",
+            {"amount": order["total"], "currency": "TWD"},
+        )
+        pay_info = confirmed.get("payInfo") if isinstance(confirmed, dict) else None
+        try:
+            confirmed_amount = sum(Decimal(str(item["amount"])) for item in pay_info) if isinstance(pay_info, list) else Decimal(-1)
+        except (KeyError, TypeError, ValueError, InvalidOperation):
+            confirmed_amount = Decimal(-1)
+        if (not isinstance(confirmed, dict)
+                or str(confirmed.get("transactionId", "")) != transaction_id
+                or str(confirmed.get("orderId", "")) != str(order_id)
+                or confirmed_amount != Decimal(order["total"])):
+            raise RuntimeError("LINE Pay confirmation did not match this order")
     except RuntimeError as error:
-        flash(str(error), "danger")
+        app.logger.warning("LINE Pay confirmation failed for order %s: %s", order_id, error)
+        flash("\u7dda\u4e0a\u4ed8\u6b3e\u78ba\u8a8d\u5931\u6557\uff0c\u8acb\u806f\u7d61\u5ba2\u670d\u3002", "danger")
         return redirect(url_for("order_history") if order["user_id"] else url_for("index"))
     if complete_line_payment(order_id, transaction_id):
+        if order.get("user_id") and (get_current_user() or {}).get("id") != order["user_id"]:
+            return redirect(url_for("login", next=url_for("order_history")))
         return render_template("checkout_success.html", order=get_order_details(order_id))
     flash("LINE Pay 已回應付款，但訂單狀態尚未更新，請聯絡商店並提供訂單編號。", "warning")
     return redirect(url_for("order_history") if order["user_id"] else url_for("index"))
@@ -1459,12 +1602,15 @@ def linepay_confirm():
 @app.get("/payment/linepay/cancel")
 def linepay_cancel():
     order_id = request.args.get("orderId", type=int)
-    if order_id and hmac.compare_digest(request.args.get("token", ""), linepay_callback_token(order_id)):
-        order = get_order_for_payment(order_id)
-        if order and order["payment_method"] == "linepay":
-            cancel_order_and_restore_stock(order_id)
-    flash("已取消 LINE Pay 付款，商品庫存已釋回。", "info")
-    return redirect(url_for("index"))
+    token_valid = bool(order_id) and hmac.compare_digest(
+        request.args.get("token", ""), linepay_callback_token(order_id)
+    )
+    if token_valid:
+        flash("\u4ed8\u6b3e\u5c1a\u672a\u78ba\u8a8d\uff0c\u8a02\u55ae\u4ecd\u4fdd\u7559\u5eab\u5b58\u3002\u82e5\u8a02\u55ae\u6301\u7e8c\u5f85\u8655\u7406\uff0c\u8acb\u806f\u7d61\u5e97\u5bb6\u3002", "info")
+    else:
+        flash("\u7121\u6cd5\u78ba\u8a8d LINE Pay \u4ed8\u6b3e\u72c0\u614b\uff0c\u8acb\u67e5\u770b\u8cfc\u8cb7\u7d00\u9304\u6216\u806f\u7d61\u5e97\u5bb6\u3002", "warning")
+    return redirect(url_for("order_history"))
+
 
 if __name__ == "__main__":
-    app.run(debug=True)
+    app.run(debug=os.environ.get("FLASK_DEBUG", "").lower() in {"1", "true", "yes"})
