@@ -37,8 +37,7 @@ from database import (
     init_db,
     get_all_products,
     get_top_ordered_products,
-    record_product_searches,
-    get_product_search_counts,
+    record_product_search_top_result,
     get_product_by_id,
     get_product_admin_values,
     get_product_categories,
@@ -389,9 +388,7 @@ def index():
     selected_category = request.args.get("category", "").strip()
     sort_mode = request.args.get("sort", "").strip()
     if sort_mode == "searches":
-        products = get_all_products()
-        search_counts = get_product_search_counts()
-        products.sort(key=lambda product: (-search_counts.get(product["id"], 0), product["id"]))
+        products = get_all_products(sort_by_search_count=True)
     elif sort_mode == "latest":
         products = get_all_products()
         products.sort(key=lambda product: (product.get("created_at") or "", product["id"]), reverse=True)
@@ -402,8 +399,8 @@ def index():
                                            -product["id"]), reverse=True)
     else:
         products = get_all_products(search=search, category=selected_category)
-        if search:
-            record_product_searches(product["id"] for product in products)
+        if search and products:
+            record_product_search_top_result(products[0]["id"])
     popular_products = get_top_ordered_products(4) if not search and not selected_category and sort_mode not in {"searches", "latest", "rating"} else []
     user = get_current_user()
     favorite_product_ids = set(get_favorite_product_ids(user["id"])) if user else set()

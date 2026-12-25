@@ -184,6 +184,14 @@ def init_db():
         """)
 
         conn.execute("""
+            CREATE TABLE IF NOT EXISTS product_search_top_counts (
+                product_id INTEGER PRIMARY KEY,
+                search_count INTEGER NOT NULL DEFAULT 0,
+                FOREIGN KEY (product_id) REFERENCES products(id) ON DELETE CASCADE
+            )
+        """)
+
+        conn.execute("""
             CREATE TABLE IF NOT EXISTS users (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 name TEXT NOT NULL,
@@ -593,22 +601,28 @@ def _attach_product_images(conn, product):
     return product
 
 
-def get_all_products(search="", category=""):
+def get_all_products(search="", category="", sort_by_search_count=False):
     with get_connection() as conn:
+        order_by = (
+            "COALESCE(product_search_top_counts.search_count, 0) DESC, products.id ASC"
+            if sort_by_search_count else "products.id ASC"
+        )
         rows = conn.execute("""
             SELECT id, name, price, description AS desc,
                    categories, photos, category AS legacy_category, stock,
                    (SELECT AVG(r.rating) FROM product_reviews r WHERE r.product_id = products.id) AS rating,
                    colors, sizes, created_at
             FROM products
-            ORDER BY id
-        """).fetchall()
+            LEFT JOIN product_search_top_counts ON product_search_top_counts.product_id = products.id
+            ORDER BY """ + order_by
+        ).fetchall()
         products = [_attach_product_images(conn, dict(row)) for row in rows]
         if category:
             products = [product for product in products if category in product["category_list"]]
         query = "".join(search.casefold().split())
         if query:
-            query_pronunciation = "".join(lazy_pinyin(query)) if lazy_pinyin else ""
+            query_pronunciation_parts = lazy_pinyin(query) if lazy_pinyin else []
+            query_pronunciation = "".join(query_pronunciation_parts)
 
             def closest_window(needle, text):
                 if not needle or not text:
@@ -616,6 +630,14 @@ def get_all_products(search="", category=""):
                 width = min(len(text), len(needle) + 1)
                 return max((SequenceMatcher(None, needle, text[i:i + width]).ratio()
                             for i in range(max(1, len(text) - width + 1))), default=0.0)
+
+            def exact_pronunciation_match(needle_parts, text):
+                if not needle_parts or not lazy_pinyin:
+                    return False
+                text_parts = lazy_pinyin(text)
+                width = len(needle_parts)
+                return any(text_parts[i:i + width] == needle_parts
+                           for i in range(len(text_parts) - width + 1))
 
             def relevance(product):
                 fields = [product.get("name", ""), product.get("desc", ""), product.get("category", "")]
@@ -627,8 +649,11 @@ def get_all_products(search="", category=""):
                     else:
                         score = closest_window(query, text)
                     if query_pronunciation and lazy_pinyin:
-                        field_pronunciation = "".join(lazy_pinyin(text))
-                        score = max(score, closest_window(query_pronunciation, field_pronunciation))
+                        if exact_pronunciation_match(query_pronunciation_parts, text):
+                            score = 1.0
+                        else:
+                            field_pronunciation = "".join(lazy_pinyin(text))
+                            score = max(score, closest_window(query_pronunciation, field_pronunciation))
                     best = max(best, score)
                 return best
             scored = [(relevance(product), product) for product in products]
@@ -653,8 +678,22 @@ def record_product_searches(product_ids):
 def get_product_search_counts():
     with get_connection() as conn:
         return {row["product_id"]: row["search_count"] for row in conn.execute(
-            "SELECT product_id, search_count FROM product_search_counts"
+            "SELECT product_id, search_count FROM product_search_top_counts"
         ).fetchall()}
+
+
+def record_product_search_top_result(product_id):
+    """Count only the best matching product returned for a search query."""
+    try:
+        product_id = int(product_id)
+    except (TypeError, ValueError):
+        return
+    with get_connection() as conn:
+        conn.execute("""
+            INSERT INTO product_search_top_counts (product_id, search_count)
+            VALUES (?, 1)
+            ON CONFLICT(product_id) DO UPDATE SET search_count = search_count + 1
+        """, (product_id,))
 
 
 def get_top_ordered_products(limit=4):
