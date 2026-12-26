@@ -82,6 +82,14 @@ sudo apt install python3 python3-venv python3-pip
 
 啟動後在瀏覽器開啟 <http://127.0.0.1:5000>。停止伺服器可在終端機按 `Ctrl+C`；離開虛擬環境可執行 `deactivate`。
 
+本機 Flask 預設使用 5000 埠。若透過 ngrok 提供外部連線，請先啟動 Flask，再於另一個終端機執行：
+
+```bash
+ngrok http 5000
+```
+
+請將 ngrok 顯示的 HTTPS 網址填入 Google OAuth 或付款服務所需的回呼設定；Google OAuth 的本機重新導向 URI 仍使用 `http://127.0.0.1:5000/auth/google/callback`。
+
 ## 環境設定
 
 應用程式會讀取專案根目錄 `.env` 中的 `KEY=VALUE` 設定。`.env` 已加入 `.gitignore`，請勿提交密碼或金鑰。只有使用 Google 登入或 LINE Pay 時才需要設定對應的值。
@@ -137,7 +145,8 @@ Windows PowerShell 使用相同命令。依命令列提示新增或維護商品�
 
 - **`python` 找不到：** Windows 可試 `py -3`；Linux 可試 `python3`，並確認已安裝 Python。
 - **無法啟動虛擬環境：** PowerShell 請參考上方執行原則指令；CMD 使用 `activate.bat`；Linux 使用 `source .venv/bin/activate`。
-- **Google 登入失敗：** 確認 `.env` 的 Client ID、Secret 與 Google Console 登入重新導向 URI 完全一致。
+- **Google 登入顯示需安裝驗證套件：** 在已啟用的專案虛擬環境中執行 `python -m pip install -r requirements.txt`，確認安裝 `google-auth`，再停止並重新啟動 Flask。若仍無法登入，確認 `.env` 的 `GOOGLE_CLIENT_ID`、`GOOGLE_CLIENT_SECRET` 與 Google Console 登入重新導向 URI 完全一致。
+- **`Address already in use` 或 5000 埠已被使用：** 若 Flask 正在另一個終端機執行，切回該視窗按 `Ctrl+C`。若找不到原視窗，可在 WSL 執行 `ss -ltnp 'sport = :5000'` 查看程序 PID，再用 `kill <PID>` 停止該程序，然後重新執行 `python3 app.py`。
 - **LINE Pay 無法付款或回呼：** 確認 Sandbox 憑證正確，且 `LINE_PAY_CALLBACK_BASE_URL` 是 LINE Pay 可連線的公開 HTTPS 網址。
 - **要重設本機資料：** 停止伺服器後刪除專案根目錄的 `store.db`，重新執行 `python app.py` 會建立新的資料庫。刪除資料庫會一併移除本機會員、商品與訂單資料。
 
