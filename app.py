@@ -133,10 +133,10 @@ def send_notification_email(recipient, title, message, link="/"):
     if not recipient or not sender or not app_password:
         return False
     email = EmailMessage()
-    email["Subject"] = f"StyleLab notification: {title}"
+    email["Subject"] = f"StyleLab 通知：{title}"
     email["From"] = sender
     email["To"] = recipient
-    email.set_content(f"{title}\n\n{message}\n\nOpen StyleLab: {link}")
+    email.set_content(f"{title}\n\n{message}\n\n前往 StyleLab：{link}")
     try:
         with smtplib.SMTP_SSL("smtp.gmail.com", 465, timeout=10) as smtp:
             smtp.login(sender, app_password)
@@ -1032,7 +1032,7 @@ def seller_update_order_status(order_id):
         if status in {"shipped", "delivered"}:
             recipient = get_order_notification_recipient(order_id)
             if recipient and recipient.get("google_sub") and recipient.get("email_notifications"):
-                title = "Order shipped" if status == "shipped" else "Order delivered"
+                title = "訂單已出貨" if status == "shipped" else "訂單已送達"
                 order = get_order_details(order_id) or {}
                 item_lines = [
                     "- {}{} x {}".format(
@@ -1042,7 +1042,8 @@ def seller_update_order_status(order_id):
                     )
                     for item in order.get("items", [])
                 ]
-                message = f"Your order #{order_id} status has been updated.\n\nItems:\n" + "\n".join(item_lines)
+                status_text = "已出貨" if status == "shipped" else "已送達"
+                message = f"你的訂單 #{order_id} {status_text}。\n\n商品明細：\n" + "\n".join(item_lines)
                 send_notification_email(recipient.get("email"), title, message,
                                        request.url_root.rstrip("/") + url_for("order_history"))
         log_admin_action(user["id"], "order_status", "order", order_id,
