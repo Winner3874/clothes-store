@@ -624,12 +624,63 @@ def get_all_products(search="", category="", sort_by_search_count=False):
             query_pronunciation_parts = lazy_pinyin(query) if lazy_pinyin else []
             query_pronunciation = "".join(query_pronunciation_parts)
 
+            # Convert Taiwanese Zhuyin input to a pinyin-like form so it can
+            # be compared with the pronunciation generated for product text.
+            zhuyin_parts = {
+                "ㄅ": "b", "ㄆ": "p", "ㄇ": "m", "ㄈ": "f",
+                "ㄉ": "d", "ㄊ": "t", "ㄋ": "n", "ㄌ": "l",
+                "ㄍ": "g", "ㄎ": "k", "ㄏ": "h", "ㄐ": "j",
+                "ㄑ": "q", "ㄒ": "x", "ㄓ": "zh", "ㄔ": "ch",
+                "ㄕ": "sh", "ㄖ": "r", "ㄗ": "z", "ㄘ": "c", "ㄙ": "s",
+                "ㄧ": "i", "ㄨ": "u", "ㄩ": "v", "ㄚ": "a", "ㄛ": "o",
+                "ㄜ": "e", "ㄝ": "e", "ㄞ": "ai", "ㄟ": "ei", "ㄠ": "ao",
+                "ㄡ": "ou", "ㄢ": "an", "ㄣ": "en", "ㄤ": "ang", "ㄥ": "eng",
+                "ㄦ": "er",
+            }
+            zhuyin_query = "".join(zhuyin_parts.get(char, "") for char in query)
+            has_zhuyin = any(char in zhuyin_parts for char in query)
+
             def closest_window(needle, text):
                 if not needle or not text:
                     return 0.0
                 width = min(len(text), len(needle) + 1)
                 return max((SequenceMatcher(None, needle, text[i:i + width]).ratio()
                             for i in range(max(1, len(text) - width + 1))), default=0.0)
+
+            def closest_pronunciation_window(needle_parts, text_parts):
+                if not needle_parts or not text_parts:
+                    return 0.0
+
+                def first_initial(syllable):
+                    initials = (
+                        "zh", "ch", "sh", "b", "p", "m", "f", "d", "t", "n",
+                        "l", "g", "k", "h", "j", "q", "x", "r", "z", "c", "s",
+                    )
+                    return next((initial for initial in initials
+                                 if syllable.startswith(initial)), "")
+
+                best = 0.0
+                # A one-character query must match one syllable. Combining
+                # neighboring syllables can make unrelated names look close.
+                if len(needle_parts) == 1:
+                    min_width = max_width = 1
+                else:
+                    min_width = max(1, len(needle_parts) - 1)
+                    max_width = min(len(text_parts), len(needle_parts) + 1)
+                for width in range(min_width, max_width + 1):
+                    for start in range(len(text_parts) - width + 1):
+                        candidate_parts = text_parts[start:start + width]
+                        candidate = "".join(candidate_parts)
+                        similarity = SequenceMatcher(
+                            None, "".join(needle_parts), candidate
+                        ).ratio()
+                        if len(needle_parts) == width == 1:
+                            # Near pronunciations such as luo/lao share the
+                            # initial and differ by only one vowel sound.
+                            if first_initial(needle_parts[0]) == first_initial(candidate_parts[0]) and similarity >= 0.60:
+                                similarity = min(1.0, similarity + 0.15)
+                        best = max(best, similarity)
+                return best
 
             def exact_pronunciation_match(needle_parts, text):
                 if not needle_parts or not lazy_pinyin:
@@ -642,7 +693,7 @@ def get_all_products(search="", category="", sort_by_search_count=False):
             def relevance(product):
                 fields = [product.get("name", ""), product.get("desc", ""), product.get("category", "")]
                 best = 0.0
-                for field in fields:
+                for field_index, field in enumerate(fields):
                     text = "".join(field.casefold().split())
                     if query in text:
                         score = 1.0 if text.startswith(query) else 0.9
@@ -652,13 +703,22 @@ def get_all_products(search="", category="", sort_by_search_count=False):
                         if exact_pronunciation_match(query_pronunciation_parts, text):
                             score = 1.0
                         else:
-                            field_pronunciation = "".join(lazy_pinyin(text))
-                            score = max(score, closest_window(query_pronunciation, field_pronunciation))
+                            score = max(score, closest_pronunciation_window(
+                                query_pronunciation_parts, lazy_pinyin(text)
+                            ))
+                    if has_zhuyin and zhuyin_query:
+                        field_pronunciation = lazy_pinyin(text) if lazy_pinyin else []
+                        score = max(score, closest_pronunciation_window(
+                            [zhuyin_query], field_pronunciation
+                        ))
+                    # Product names should lead over incidental matches in
+                    # longer descriptions or category text.
+                    score *= (1.0, 0.80, 0.88)[field_index]
                     best = max(best, score)
                 return best
             scored = [(relevance(product), product) for product in products]
             products = [product for score, product in sorted(scored, key=lambda item: item[0], reverse=True)
-                        if score >= 0.45]
+                        if score >= 0.60]
         return products
 
 
