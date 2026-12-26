@@ -205,6 +205,22 @@ def protect_state_changing_requests():
         abort(400, description="Cross-origin form submission rejected")
 
 
+@app.before_request
+def sync_paid_checkout_carts():
+    snapshots = session.get("checkout_cart_snapshots", {})
+    if not isinstance(snapshots, dict):
+        return
+    for raw_order_id in list(snapshots):
+        try:
+            order_id = int(raw_order_id)
+        except (TypeError, ValueError):
+            snapshots.pop(raw_order_id, None)
+            continue
+        order = get_order_for_payment(order_id)
+        if order and order["status"] in {"paid", "shipped", "delivered"}:
+            clear_paid_order_from_cart(order_id)
+
+
 def line_pay_request(path, body):
     """Send a signed LINE Pay Online API v3 request."""
     channel_id = os.environ.get("LINE_PAY_CHANNEL_ID", "").strip()
@@ -358,6 +374,30 @@ def get_cart_items():
             "size": size,
         })
     return items, total
+
+
+def clear_paid_order_from_cart(order_id):
+    """Remove only the cart quantities that were included in a paid order."""
+    snapshots = session.get("checkout_cart_snapshots", {})
+    snapshot = snapshots.pop(str(order_id), None) if isinstance(snapshots, dict) else None
+    if not snapshot:
+        return
+    cart = session.get("cart", {})
+    if not isinstance(cart, dict):
+        cart = {}
+    for key, ordered_quantity in snapshot.items():
+        try:
+            ordered_quantity = int(ordered_quantity)
+            current_quantity = int(cart.get(key, 0))
+        except (TypeError, ValueError):
+            continue
+        remaining = current_quantity - ordered_quantity
+        if remaining > 0:
+            cart[key] = remaining
+        else:
+            cart.pop(key, None)
+    session["cart"] = cart
+    session["checkout_cart_snapshots"] = snapshots
 
 
 def login_required(view):
@@ -916,7 +956,7 @@ def favorite_toggle(product_id):
 @login_required
 def order_history():
     user = get_current_user()
-    statuses = {"pending", "paid", "shipped", "delivered", "cancelled"}
+    statuses = {"paid", "shipped", "delivered"}
     selected_status = request.args.get("status", "").strip()
     if selected_status not in statuses:
         selected_status = ""
@@ -932,14 +972,14 @@ def seller_dashboard():
     orders = get_admin_orders()
     products = get_all_products()
     counts = {status: sum(order["status"] == status for order in orders)
-              for status in ("pending", "paid", "shipped", "delivered", "cancelled")}
+              for status in ("paid", "shipped", "delivered")}
     return render_template("seller_dashboard.html", counts=counts, product_count=len(products), order_count=len(orders))
 
 
 @app.get("/seller/orders")
 @seller_required
 def seller_orders():
-    statuses = {"pending", "paid", "shipped", "delivered", "cancelled"}
+    statuses = {"paid", "shipped", "delivered"}
     selected_status = request.args.get("status", "").strip()
     if selected_status not in statuses:
         selected_status = ""
@@ -1006,7 +1046,7 @@ def seller_review_reply(review_id):
 @seller_required
 def seller_update_order_status(order_id):
     status = request.form.get("status", "")
-    labels = {"pending": "處理中", "paid": "已付款", "shipped": "已出貨", "delivered": "已送達", "cancelled": "已取消"}
+    labels = {"paid": "已付款", "shipped": "已出貨", "delivered": "已送達"}
     if status not in labels:
         abort(400)
     user = get_current_user()
@@ -1031,7 +1071,7 @@ def seller_update_order_status(order_id):
                          json.dumps({"from": labels[previous], "to": labels[status]}, ensure_ascii=False))
         flash(f"訂單 #{order_id} 狀態已更新為「{labels[status]}」。", "success")
     current_filter = request.form.get("return_status", "")
-    next_filter = status if current_filter and status != "cancelled" else current_filter
+    next_filter = status if current_filter else current_filter
     return redirect(url_for("seller_orders", status=next_filter,
                             product=request.form.get("return_product", ""),
                             user=request.form.get("return_user", "")))
@@ -1126,6 +1166,8 @@ def seller_delete_product(product_id):
         log_admin_action(user["id"], "product_deleted", "product", product_id,
                          json.dumps(snapshot, ensure_ascii=False))
         flash("商品已刪除。", "success")
+    else:
+        flash("此商品有付款中的購物車保留，暫時不能刪除。", "warning")
     return redirect(url_for("seller_products", category=request.form.get("category_filter", "")))
 
 
@@ -1438,6 +1480,11 @@ def checkout():
             shipping_address=shipping_address, recipient_name=recipient_name,
             recipient_phone=recipient_phone,
         )
+        snapshots = session.get("checkout_cart_snapshots", {})
+        if not isinstance(snapshots, dict):
+            snapshots = {}
+        snapshots[str(order_id)] = {str(key): int(quantity) for key, quantity in cart.items()}
+        session["checkout_cart_snapshots"] = snapshots
         session.pop("ecpay_selected_store", None)
         if payment_method == "ecpay":
             merchant_id = os.environ.get("ECPAY_MERCHANT_ID", "").strip()
@@ -1467,7 +1514,6 @@ def checkout():
                 "EncryptType": "1",
             }
             params["CheckMacValue"] = ecpay_checksum(params)
-            session.pop("cart", None)
             return render_template("ecpay_redirect.html", payment_url=ecpay_trade_url(), params=params)
         base_url = linepay_callback_base_url()
         products = []
@@ -1494,11 +1540,14 @@ def checkout():
             raise RuntimeError("LINE Pay returned an invalid payment URL")
         if not set_line_transaction(order_id, transaction_id):
             raise RuntimeError("無法保存 LINE Pay 交易資料，請稍後重試")
-        session.pop("cart", None)
         return redirect(payment_url)
     except (ValueError, TypeError, RuntimeError) as error:
         if order_id is not None:
             cancel_order_and_restore_stock(order_id)
+            snapshots = session.get("checkout_cart_snapshots", {})
+            if isinstance(snapshots, dict):
+                snapshots.pop(str(order_id), None)
+                session["checkout_cart_snapshots"] = snapshots
         flash(str(error), "warning")
         return redirect(url_for("cart"))
 
@@ -1550,9 +1599,10 @@ def ecpay_result(order_id):
     if order.get("user_id") and (get_current_user() or {}).get("id") != order["user_id"]:
         return redirect(url_for("login", next=url_for("order_history")))
     if order["status"] == "paid":
+        clear_paid_order_from_cart(order_id)
         return render_template("checkout_success.html", order=get_order_details(order_id))
-    flash("付款結果正在確認中，請稍後查看購買紀錄。", "info")
-    return redirect(url_for("order_history") if order["user_id"] else url_for("index"))
+    flash("付款尚未完成，購物車已保留；完成付款後才會建立訂單。", "info")
+    return redirect(url_for("cart") if order["user_id"] else url_for("index"))
 
 
 @app.get("/payment/linepay/confirm")
@@ -1568,6 +1618,7 @@ def linepay_confirm():
     if order["status"] == "paid":
         if order.get("user_id") and (get_current_user() or {}).get("id") != order["user_id"]:
             return redirect(url_for("login", next=url_for("order_history")))
+        clear_paid_order_from_cart(order_id)
         return render_template("checkout_success.html", order=get_order_details(order_id))
     try:
         confirmed = line_pay_request(
@@ -1591,6 +1642,7 @@ def linepay_confirm():
     if complete_line_payment(order_id, transaction_id):
         if order.get("user_id") and (get_current_user() or {}).get("id") != order["user_id"]:
             return redirect(url_for("login", next=url_for("order_history")))
+        clear_paid_order_from_cart(order_id)
         return render_template("checkout_success.html", order=get_order_details(order_id))
     flash("LINE Pay 已回應付款，但訂單狀態尚未更新，請聯絡商店並提供訂單編號。", "warning")
     return redirect(url_for("order_history") if order["user_id"] else url_for("index"))
@@ -1603,10 +1655,10 @@ def linepay_cancel():
         request.args.get("token", ""), linepay_callback_token(order_id)
     )
     if token_valid:
-        flash("\u4ed8\u6b3e\u5c1a\u672a\u78ba\u8a8d\uff0c\u8a02\u55ae\u4ecd\u4fdd\u7559\u5eab\u5b58\u3002\u82e5\u8a02\u55ae\u6301\u7e8c\u5f85\u8655\u7406\uff0c\u8acb\u806f\u7d61\u5e97\u5bb6\u3002", "info")
+        flash("尚未完成付款，購物車已保留；完成付款後才會建立訂單。", "info")
     else:
-        flash("\u7121\u6cd5\u78ba\u8a8d LINE Pay \u4ed8\u6b3e\u72c0\u614b\uff0c\u8acb\u67e5\u770b\u8cfc\u8cb7\u7d00\u9304\u6216\u806f\u7d61\u5e97\u5bb6\u3002", "warning")
-    return redirect(url_for("order_history"))
+        flash("無法確認 LINE Pay 付款狀態，請重新整理購物車確認。", "warning")
+    return redirect(url_for("cart"))
 
 
 if __name__ == "__main__":

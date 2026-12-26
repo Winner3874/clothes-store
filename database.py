@@ -322,6 +322,7 @@ def init_db():
                 user_id INTEGER,
                 total INTEGER NOT NULL CHECK (total >= 0),
                 status TEXT NOT NULL DEFAULT 'pending',
+                stock_deducted INTEGER NOT NULL DEFAULT 1,
                 created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
                 FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE SET NULL
             )
@@ -342,6 +343,8 @@ def init_db():
             "shipping_address": "TEXT NOT NULL DEFAULT ''",
             "recipient_name": "TEXT NOT NULL DEFAULT ''",
             "recipient_phone": "TEXT NOT NULL DEFAULT ''",
+            # Existing pending orders already reduced stock under the old flow.
+            "stock_deducted": "INTEGER NOT NULL DEFAULT 1",
         }.items():
             if column not in order_columns:
                 conn.execute(f"ALTER TABLE orders ADD COLUMN {column} {definition}")
@@ -770,14 +773,14 @@ def record_product_search_top_result(product_id):
 
 
 def get_top_ordered_products(limit=4):
-    """Return products ranked by the number of non-cancelled orders they appear in."""
+    """Rank products using orders whose payment has been confirmed."""
     with get_connection() as conn:
         rows = conn.execute("""
             SELECT p.id, p.name, p.price, p.description AS desc,
                    p.categories, p.photos, p.category AS legacy_category, p.stock,
                    (SELECT AVG(r.rating) FROM product_reviews r WHERE r.product_id = p.id) AS rating,
                    p.colors, p.sizes,
-                   COUNT(DISTINCT CASE WHEN o.status != 'cancelled' THEN o.id END) AS order_count
+                   COUNT(DISTINCT CASE WHEN o.status IN ('paid', 'shipped', 'delivered') THEN o.id END) AS order_count
             FROM products p
             LEFT JOIN order_items i ON i.product_id = p.id
             LEFT JOIN orders o ON o.id = i.order_id
@@ -994,7 +997,7 @@ def get_favorite_products(user_id):
 def get_orders_by_user(user_id):
     with get_connection() as conn:
         rows = conn.execute(
-            "SELECT id, total, status, created_at, shipping_method, shipping_location, shipping_address, recipient_name, recipient_phone FROM orders WHERE user_id = ? ORDER BY id DESC",
+            "SELECT id, total, status, created_at, shipping_method, shipping_location, shipping_address, recipient_name, recipient_phone FROM orders WHERE user_id = ? AND status IN ('paid', 'shipped', 'delivered') ORDER BY id DESC",
             (user_id,),
         ).fetchall()
         orders = []
@@ -1178,7 +1181,8 @@ def get_admin_orders(status="", product="", user_query=""):
                    u.name AS customer_name, u.username AS customer_username, u.email AS customer_email
             FROM orders o LEFT JOIN users u ON u.id = o.user_id
         """
-        clauses, params = [], []
+        clauses = ["o.status IN ('paid', 'shipped', 'delivered')"]
+        params = []
         if status:
             clauses.append("o.status = ?")
             params.append(status)
@@ -1375,6 +1379,19 @@ def add_product(name, price, description="", *, photos="", category="", categori
         return product_id
 
 
+def _reserved_stock_for_product(conn, product_id, exclude_order_id=None):
+    sql = """
+        SELECT COALESCE(SUM(i.quantity), 0)
+        FROM order_items i JOIN orders o ON o.id = i.order_id
+        WHERE i.product_id = ? AND o.status = 'pending' AND o.stock_deducted = 0
+    """
+    params = [product_id]
+    if exclude_order_id is not None:
+        sql += " AND o.id != ?"
+        params.append(exclude_order_id)
+    return int(conn.execute(sql, params).fetchone()[0])
+
+
 def update_product(product_id, **fields):
     allowed = {"name", "price", "description", "categories", "photos", "stock", "rating", "colors", "sizes"}
     unknown = set(fields) - allowed
@@ -1388,6 +1405,11 @@ def update_product(product_id, **fields):
     if "rating" in fields and fields["rating"] is not None and not 0 <= fields["rating"] <= 5:
         raise ValueError("rating must be blank or between 0 and 5")
     with get_connection() as conn:
+        if "stock" in fields:
+            conn.execute("BEGIN IMMEDIATE")
+            reserved = _reserved_stock_for_product(conn, product_id)
+            if fields["stock"] < reserved:
+                raise ValueError(f"庫存不能低於付款中的保留數量 {reserved}")
         current = conn.execute("SELECT * FROM products WHERE id = ?", (product_id,)).fetchone()
         if current is None:
             return False
@@ -1415,6 +1437,9 @@ def update_product(product_id, **fields):
 
 def delete_product(product_id):
     with get_connection() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        if _reserved_stock_for_product(conn, product_id):
+            return False
         cursor = conn.execute("DELETE FROM products WHERE id = ?", (product_id,))
         return cursor.rowcount == 1
 
@@ -1476,6 +1501,7 @@ def create_order(cart, user_id=None, payment_method="manual", *, shipping_method
         conn.execute("BEGIN IMMEDIATE")
         items = []
         total = 0
+        requested_by_product = {}
 
         # 重新從資料庫讀取商品價格
         for cart_key, quantity in cart.items():
@@ -1495,11 +1521,9 @@ def create_order(cart, user_id=None, payment_method="manual", *, shipping_method
             if product is None:
                 raise ValueError("商品不存在")
 
-            if quantity > product["stock"]:
-                raise ValueError(f"{product['name']} 庫存不足，目前剩餘 {product['stock']} 件")
-
             subtotal = product["price"] * quantity
             total += subtotal
+            requested_by_product[product["id"]] = requested_by_product.get(product["id"], 0) + quantity
 
             items.append({
                 "product_id": product["id"],
@@ -1509,24 +1533,25 @@ def create_order(cart, user_id=None, payment_method="manual", *, shipping_method
                 "selected_options": selected_options,
             })
 
+        for product_id, quantity in requested_by_product.items():
+            product = conn.execute(
+                "SELECT name, stock FROM products WHERE id = ?", (product_id,)
+            ).fetchone()
+            reserved = _reserved_stock_for_product(conn, product_id)
+            available = product["stock"] - reserved
+            if quantity > available:
+                raise ValueError(f"{product['name']} 庫存不足，目前可購買 {max(0, available)} 件")
+
         # 建立訂單主表
         cursor = conn.execute("""
             INSERT INTO orders (
-                user_id, total, status, payment_method, shipping_method,
+                user_id, total, status, stock_deducted, payment_method, shipping_method,
                 shipping_location, shipping_address, recipient_name, recipient_phone
-            ) VALUES (?, ?, 'pending', ?, ?, ?, ?, ?, ?)
+            ) VALUES (?, ?, 'pending', 0, ?, ?, ?, ?, ?, ?)
         """, (user_id, total, payment_method, shipping_method, shipping_location,
               shipping_address, recipient_name, recipient_phone))
 
         order_id = cursor.lastrowid
-
-        for item in items:
-            updated = conn.execute(
-                "UPDATE products SET stock = stock - ? WHERE id = ? AND stock >= ?",
-                (item["quantity"], item["product_id"], item["quantity"]),
-            )
-            if updated.rowcount != 1:
-                raise ValueError("商品庫存已變動，請重新確認購物車數量")
 
         # 建立訂單明細
         conn.executemany("""
@@ -1573,18 +1598,53 @@ def get_order_for_payment(order_id):
 
 
 def complete_line_payment(order_id, transaction_id):
-    with get_connection() as conn:
-        cursor = conn.execute(
-            "UPDATE orders SET status = 'paid' WHERE id = ? AND status = 'pending' AND payment_method = 'linepay' AND line_transaction_id = ?",
-            (order_id, str(transaction_id)),
-        )
-        return cursor.rowcount == 1
+    return _complete_order_payment(order_id, "linepay", str(transaction_id))
 
 
 def complete_ecpay_payment(order_id):
+    return _complete_order_payment(order_id, "ecpay")
+
+
+def _complete_order_payment(order_id, payment_method, transaction_id=None):
     with get_connection() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        order = conn.execute(
+            "SELECT status, payment_method, line_transaction_id, stock_deducted FROM orders WHERE id = ?",
+            (order_id,),
+        ).fetchone()
+        if (order is None or order["payment_method"] != payment_method
+                or (transaction_id is not None and order["line_transaction_id"] != transaction_id)):
+            return False
+        if order["status"] in {"paid", "shipped", "delivered"}:
+            return True
+        if order["status"] != "pending":
+            return False
+
+        if not order["stock_deducted"]:
+            item_rows = conn.execute(
+                "SELECT product_id, SUM(quantity) AS quantity FROM order_items WHERE order_id = ? AND product_id IS NOT NULL GROUP BY product_id",
+                (order_id,),
+            ).fetchall()
+            stock_updates = []
+            for item in item_rows:
+                product = conn.execute(
+                    "SELECT stock FROM products WHERE id = ?", (item["product_id"],)
+                ).fetchone()
+                reserved_elsewhere = _reserved_stock_for_product(
+                    conn, item["product_id"], exclude_order_id=order_id
+                )
+                if product is None or item["quantity"] > product["stock"] - reserved_elsewhere:
+                    return False
+                stock_updates.append((item["quantity"], item["product_id"]))
+
+            for quantity, product_id in stock_updates:
+                conn.execute(
+                    "UPDATE products SET stock = stock - ? WHERE id = ? AND stock >= ?",
+                    (quantity, product_id, quantity),
+                )
+
         cursor = conn.execute(
-            "UPDATE orders SET status = 'paid' WHERE id = ? AND status = 'pending' AND payment_method = 'ecpay'",
+            "UPDATE orders SET status = 'paid', stock_deducted = 1 WHERE id = ? AND status = 'pending'",
             (order_id,),
         )
         return cursor.rowcount == 1
@@ -1593,20 +1653,27 @@ def complete_ecpay_payment(order_id):
 def cancel_order_and_restore_stock(order_id):
     with get_connection() as conn:
         conn.execute("BEGIN IMMEDIATE")
+        order = conn.execute(
+            "SELECT stock_deducted FROM orders WHERE id = ? AND status = 'pending'",
+            (order_id,),
+        ).fetchone()
+        if order is None:
+            return False
         cursor = conn.execute(
             "UPDATE orders SET status = 'cancelled' WHERE id = ? AND status = 'pending'",
             (order_id,),
         )
         if cursor.rowcount != 1:
             return False
-        items = conn.execute(
-            "SELECT product_id, quantity FROM order_items WHERE order_id = ? AND product_id IS NOT NULL",
-            (order_id,),
-        ).fetchall()
-        conn.executemany(
-            "UPDATE products SET stock = stock + ? WHERE id = ?",
-            [(item["quantity"], item["product_id"]) for item in items],
-        )
+        if order["stock_deducted"]:
+            items = conn.execute(
+                "SELECT product_id, quantity FROM order_items WHERE order_id = ? AND product_id IS NOT NULL",
+                (order_id,),
+            ).fetchall()
+            conn.executemany(
+                "UPDATE products SET stock = stock + ? WHERE id = ?",
+                [(item["quantity"], item["product_id"]) for item in items],
+            )
         return True
 
 
@@ -1614,6 +1681,10 @@ def set_product_stock(product_id, stock):
     if not isinstance(stock, int) or stock < 0:
         raise ValueError("庫存數量必須是 0 或以上的整數")
     with get_connection() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        reserved = _reserved_stock_for_product(conn, product_id)
+        if stock < reserved:
+            raise ValueError(f"庫存不能低於付款中的保留數量 {reserved}")
         cursor = conn.execute(
             "UPDATE products SET stock = ? WHERE id = ?", (stock, product_id)
         )
