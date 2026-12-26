@@ -291,7 +291,13 @@
             form.dataset.saving = "true";
             fetch(form.action, {method:"POST", body:new FormData(form), headers:{"X-Requested-With":"XMLHttpRequest"}, credentials:"same-origin"})
                 .then((response) => { if (!response.ok) throw new Error("Like update failed"); return response.json(); })
-                .then((data) => { button.textContent = `${data.added ? "\u2665" : "\u2661"} \u8b9a ${data.like_count}`; })
+                .then((data) => {
+                    button.dataset.liked = data.added ? "true" : "false";
+                    button.setAttribute("aria-pressed", button.dataset.liked);
+                    button.classList.toggle("is-liked", data.added);
+                    const label = button.querySelector("span");
+                    if (label) label.textContent = `\u8b9a ${data.like_count}`;
+                })
                 .catch(() => {})
                 .finally(() => { form.dataset.saving = "false"; });
             return;

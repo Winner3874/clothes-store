@@ -18,7 +18,7 @@
             {% for note in notifications %}
                 <article class="notification-card {% if not note.is_read %}unread{% endif %}">
                     <span class="notification-card-icon" aria-hidden="true">{% if note.kind == 'delivery' %}&#128230;{% elif note.kind == 'reply' %}&#128172;{% else %}&#10024;{% endif %}</span>
-                    <div class="notification-card-content"><div class="notification-card-title"><h2>{{ note.title }}</h2>{% if not note.is_read %}<span class="notification-unread-label">&#26410;&#35712;</span>{% endif %}</div><p>{{ note.message }}</p><time>{{ note.created_at }}</time></div>
+                    <div class="notification-card-content"><div class="notification-card-title"><h2>{{ note.title }}</h2>{% if not note.is_read %}<span class="notification-unread-label">&#26410;&#35712;</span>{% endif %}</div><p class="notification-message">{{ note.message }}</p><time>{{ note.created_at }}</time></div>
                     <div class="notification-card-actions">
                         {% if note.kind == 'reply' and note.link %}<a class="notification-view-link" href="{{ note.link }}">&#21069;&#24448;&#35413;&#35542;</a>{% endif %}
                         <form method="post" action="{{ url_for('notification_delete', notification_id=note.id) }}" onsubmit="return confirm('&#30906;&#23450;&#21034;&#38500;&#36889;&#21063;&#36890;&#30693;&#21966;&#65311;')"><button class="notification-delete-button" type="submit" aria-label="&#21034;&#38500;&#36890;&#30693;">&#21034;&#38500;</button></form>

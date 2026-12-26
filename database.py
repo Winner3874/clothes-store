@@ -248,6 +248,17 @@ def init_db():
         conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS users_google_sub_unique ON users(google_sub) WHERE google_sub IS NOT NULL")
 
         conn.execute("""
+            CREATE TABLE IF NOT EXISTS user_cart_items (
+                user_id INTEGER NOT NULL,
+                cart_key TEXT NOT NULL,
+                quantity INTEGER NOT NULL CHECK (quantity > 0),
+                updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                PRIMARY KEY (user_id, cart_key),
+                FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+            )
+        """)
+
+        conn.execute("""
             CREATE TABLE IF NOT EXISTS notifications (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 user_id INTEGER NOT NULL,
@@ -345,6 +356,7 @@ def init_db():
             "recipient_phone": "TEXT NOT NULL DEFAULT ''",
             # Existing pending orders already reduced stock under the old flow.
             "stock_deducted": "INTEGER NOT NULL DEFAULT 1",
+            "cart_cleared": "INTEGER NOT NULL DEFAULT 0",
         }.items():
             if column not in order_columns:
                 conn.execute(f"ALTER TABLE orders ADD COLUMN {column} {definition}")
@@ -1206,19 +1218,16 @@ def get_admin_orders(status="", product="", user_query=""):
 
 
 def update_admin_order_status(order_id, status):
-    if status not in {"shipped", "delivered"}:
-        raise ValueError("Payment status is controlled by the verified payment callback")
+    if status not in {"paid", "shipped", "delivered"}:
+        raise ValueError("Invalid order status")
     with get_connection() as conn:
         conn.execute("BEGIN IMMEDIATE")
         order = conn.execute("SELECT status FROM orders WHERE id = ?", (order_id,)).fetchone()
         if order is None:
             return None
         old_status = order["status"]
-        allowed_next = {"paid": "shipped", "shipped": "delivered"}
         if old_status == status:
             return old_status
-        if allowed_next.get(old_status) != status:
-            raise ValueError("Order status cannot skip payment or shipping steps")
         cursor = conn.execute(
             "UPDATE orders SET status = ? WHERE id = ? AND status = ?",
             (status, order_id, old_status),
@@ -1228,9 +1237,22 @@ def update_admin_order_status(order_id, status):
         customer = conn.execute("SELECT user_id FROM orders WHERE id = ?", (order_id,)).fetchone()
         if customer and customer["user_id"]:
             if status == "shipped":
-                title, message = "\u8a02\u55ae\u5df2\u51fa\u8ca8", f"\u4f60\u7684\u8a02\u55ae #{order_id} \u5df2\u51fa\u8ca8\u3002"
+                title, lead = "\u8a02\u55ae\u5df2\u51fa\u8ca8", f"\u4f60\u7684\u8a02\u55ae #{order_id} \u5df2\u51fa\u8ca8\u3002"
             else:
-                title, message = "\u8a02\u55ae\u5df2\u9001\u9054", f"\u4f60\u7684\u8a02\u55ae #{order_id} \u5df2\u9001\u9054\u3002"
+                title, lead = ("\u8a02\u55ae\u5df2\u9001\u9054", f"\u4f60\u7684\u8a02\u55ae #{order_id} \u5df2\u9001\u9054\u3002") if status == "delivered" else ("\u8a02\u55ae\u72c0\u614b\u5df2\u66f4\u65b0", f"\u4f60\u7684\u8a02\u55ae #{order_id} \u72c0\u614b\u5df2\u66f4\u65b0\u70ba\u5df2\u4ed8\u6b3e\u3002")
+            items = conn.execute(
+                "SELECT product_name, selected_options, quantity FROM order_items WHERE order_id = ? ORDER BY id",
+                (order_id,),
+            ).fetchall()
+            details = "\n".join(
+                "- {}{} \u00d7 {}".format(
+                    item["product_name"],
+                    " ({})".format(item["selected_options"]) if item["selected_options"] else "",
+                    item["quantity"],
+                )
+                for item in items
+            )
+            message = f"{lead}\n\n\u5546\u54c1\u660e\u7d30\uff1a\n{details}"
             conn.execute("INSERT INTO notifications (user_id, title, message, kind, link) VALUES (?, ?, ?, ?, ?)",
                          (customer["user_id"], title, message, "delivery", "/orders"))
         return old_status
@@ -1485,6 +1507,66 @@ def delete_product_image(image_id, product_id):
             (",".join(remaining), product_id),
         )
         return row["image_url"]
+
+
+def get_user_cart(user_id):
+    with get_connection() as conn:
+        rows = conn.execute(
+            "SELECT cart_key, quantity FROM user_cart_items WHERE user_id = ?",
+            (user_id,),
+        ).fetchall()
+        return {row["cart_key"]: row["quantity"] for row in rows}
+
+
+def set_user_cart_item(user_id, cart_key, quantity):
+    with get_connection() as conn:
+        if quantity <= 0:
+            conn.execute("DELETE FROM user_cart_items WHERE user_id = ? AND cart_key = ?", (user_id, cart_key))
+        else:
+            conn.execute("""
+                INSERT INTO user_cart_items (user_id, cart_key, quantity, updated_at)
+                VALUES (?, ?, ?, CURRENT_TIMESTAMP)
+                ON CONFLICT(user_id, cart_key) DO UPDATE SET
+                    quantity = excluded.quantity, updated_at = CURRENT_TIMESTAMP
+            """, (user_id, cart_key, quantity))
+
+
+def clear_user_cart(user_id):
+    with get_connection() as conn:
+        conn.execute("DELETE FROM user_cart_items WHERE user_id = ?", (user_id,))
+
+
+def clear_paid_user_cart_order(user_id, order_id):
+    """Subtract purchased quantities from the account cart after payment."""
+    with get_connection() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        order = conn.execute(
+            "SELECT status, cart_cleared FROM orders WHERE id = ? AND user_id = ?",
+            (order_id, user_id),
+        ).fetchone()
+        if not order or order["status"] not in {"paid", "shipped", "delivered"} or order["cart_cleared"]:
+            return
+        conn.execute("UPDATE orders SET cart_cleared = 1 WHERE id = ?", (order_id,))
+        rows = conn.execute("""
+            SELECT oi.quantity, oi.selected_options, oi.product_id
+            FROM order_items oi JOIN orders o ON o.id = oi.order_id
+            WHERE oi.order_id = ? AND o.user_id = ?
+        """, (order_id, user_id)).fetchall()
+        for row in rows:
+            options = [part.strip() for part in (row["selected_options"] or "").split(" / ")]
+            key = "|".join([str(row["product_id"])] + options) if row["product_id"] else ""
+            if not key:
+                continue
+            current = conn.execute(
+                "SELECT quantity FROM user_cart_items WHERE user_id = ? AND cart_key = ?",
+                (user_id, key),
+            ).fetchone()
+            if current:
+                remaining = current["quantity"] - row["quantity"]
+                if remaining > 0:
+                    conn.execute("UPDATE user_cart_items SET quantity = ?, updated_at = CURRENT_TIMESTAMP WHERE user_id = ? AND cart_key = ?", (remaining, user_id, key))
+                else:
+                    conn.execute("DELETE FROM user_cart_items WHERE user_id = ? AND cart_key = ?", (user_id, key))
 
 
 def create_order(cart, user_id=None, payment_method="manual", *, shipping_method="", shipping_location="", shipping_address="", recipient_name="", recipient_phone=""):

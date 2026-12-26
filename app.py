@@ -97,6 +97,10 @@ from database import (
     mark_all_notifications_read,
     delete_notification,
     get_review_owner,
+    get_user_cart,
+    set_user_cart_item,
+    clear_user_cart,
+    clear_paid_user_cart_order,
 )
 from styles import STYLESHEET
 
@@ -159,10 +163,7 @@ DUMMY_PASSWORD_HASH = generate_password_hash(secrets.token_urlsafe(32))
 
 
 def establish_user_session(user_id):
-    cart = session.get("cart")
     session.clear()
-    if isinstance(cart, dict):
-        session["cart"] = cart
     session["user_id"] = user_id
     session.permanent = True
 
@@ -203,22 +204,6 @@ def protect_state_changing_requests():
             or parsed.scheme not in {"http", "https"}
             or (request.is_secure and parsed.scheme != "https")):
         abort(400, description="Cross-origin form submission rejected")
-
-
-@app.before_request
-def sync_paid_checkout_carts():
-    snapshots = session.get("checkout_cart_snapshots", {})
-    if not isinstance(snapshots, dict):
-        return
-    for raw_order_id in list(snapshots):
-        try:
-            order_id = int(raw_order_id)
-        except (TypeError, ValueError):
-            snapshots.pop(raw_order_id, None)
-            continue
-        order = get_order_for_payment(order_id)
-        if order and order["status"] in {"paid", "shipped", "delivered"}:
-            clear_paid_order_from_cart(order_id)
 
 
 def line_pay_request(path, body):
@@ -331,14 +316,15 @@ def get_current_user():
 def inject_current_user():
     user = get_current_user()
     return {"current_user": user,
-            "cart_count": sum(q for q in session.get("cart", {}).values() if isinstance(q, int) and q > 0),
+            "cart_count": sum(get_user_cart(user["id"]).values()) if user else 0,
             "notification_unread_count": get_unread_notification_count(user["id"]) if user else 0,
             "notification_items": get_notifications(user["id"], 5) if user else []}
 
 
 def get_cart_items():
-    """Resolve the session cart into the rows expected by the cart template."""
-    cart = session.get("cart", {})
+    """Resolve the signed-in account cart into display rows."""
+    user = get_current_user()
+    cart = get_user_cart(user["id"]) if user else {}
     if not isinstance(cart, dict):
         return [], 0
 
@@ -377,27 +363,10 @@ def get_cart_items():
 
 
 def clear_paid_order_from_cart(order_id):
-    """Remove only the cart quantities that were included in a paid order."""
-    snapshots = session.get("checkout_cart_snapshots", {})
-    snapshot = snapshots.pop(str(order_id), None) if isinstance(snapshots, dict) else None
-    if not snapshot:
-        return
-    cart = session.get("cart", {})
-    if not isinstance(cart, dict):
-        cart = {}
-    for key, ordered_quantity in snapshot.items():
-        try:
-            ordered_quantity = int(ordered_quantity)
-            current_quantity = int(cart.get(key, 0))
-        except (TypeError, ValueError):
-            continue
-        remaining = current_quantity - ordered_quantity
-        if remaining > 0:
-            cart[key] = remaining
-        else:
-            cart.pop(key, None)
-    session["cart"] = cart
-    session["checkout_cart_snapshots"] = snapshots
+    """Remove purchased quantities from the account cart after payment."""
+    order = get_order_for_payment(order_id)
+    if order and order.get("user_id"):
+        clear_paid_user_cart_order(order["user_id"], order_id)
 
 
 def login_required(view):
@@ -914,7 +883,7 @@ def cart():
 
 @app.post("/logout")
 def logout():
-    session.pop("user_id", None)
+    session.clear()
     flash("你已登出。", "success")
     return redirect(url_for("index"))
 
@@ -1064,7 +1033,16 @@ def seller_update_order_status(order_id):
             recipient = get_order_notification_recipient(order_id)
             if recipient and recipient.get("google_sub") and recipient.get("email_notifications"):
                 title = "Order shipped" if status == "shipped" else "Order delivered"
-                message = f"Your order #{order_id} status has been updated."
+                order = get_order_details(order_id) or {}
+                item_lines = [
+                    "- {}{} x {}".format(
+                        item["product_name"],
+                        " ({})".format(item["selected_options"]) if item["selected_options"] else "",
+                        item["quantity"],
+                    )
+                    for item in order.get("items", [])
+                ]
+                message = f"Your order #{order_id} status has been updated.\n\nItems:\n" + "\n".join(item_lines)
                 send_notification_email(recipient.get("email"), title, message,
                                        request.url_root.rstrip("/") + url_for("order_history"))
         log_admin_action(user["id"], "order_status", "order", order_id,
@@ -1284,7 +1262,8 @@ def add_to_cart(product_id):
     if color not in colors or size not in sizes or quantity < 1 or quantity > 99:
         flash("\u8acb\u9078\u64c7\u6709\u6548\u7684\u5546\u54c1\u898f\u683c\u8207\u6578\u91cf\u3002", "warning")
         return redirect(url_for("product_detail", product_id=product_id))
-    cart = session.get("cart", {})
+    user = get_current_user()
+    cart = get_user_cart(user["id"])
     key = f"{product_id}|{color}|{size}"
     existing = cart.get(key, 0)
     if not isinstance(existing, int) or existing < 0:
@@ -1296,7 +1275,7 @@ def add_to_cart(product_id):
         flash(f"此商品剩餘 {max(0, product['stock'] - already_in_cart)} 個。", "warning")
         return redirect(url_for("cart"))
     cart[key] = min(existing + quantity, 99)
-    session["cart"] = cart
+    set_user_cart_item(user["id"], key, cart[key])
     return_to = safe_local_redirect(
         request.args.get("return_to", ""), url_for("product_detail", product_id=product_id)
     )
@@ -1310,7 +1289,8 @@ def add_to_cart(product_id):
 
 @app.post("/cart/update/<int:product_id>")
 def update_cart_quantity(product_id):
-    cart = session.get("cart", {})
+    user = get_current_user()
+    cart = get_user_cart(user["id"]) if user else {}
     key = request.form.get("cart_key", str(product_id))
     if not key.startswith(f"{product_id}|") and key != str(product_id):
         abort(400)
@@ -1326,33 +1306,35 @@ def update_cart_quantity(product_id):
         max_quantity = min(99, product["stock"] - other_quantity)
         if max_quantity < 1:
             cart.pop(key, None)
+            set_user_cart_item(user["id"], key, 0)
         else:
             if quantity > max_quantity:
                 flash(f"此商品剩餘 {max_quantity} 個。", "warning")
             cart[key] = min(max(1, quantity), max_quantity)
-        session["cart"] = cart
+            set_user_cart_item(user["id"], key, cart[key])
     return redirect(url_for("cart"))
 
 
 @app.post("/cart/remove/<int:product_id>")
 def remove_from_cart(product_id):
-    cart = session.get("cart", {})
+    user = get_current_user()
+    cart = get_user_cart(user["id"]) if user else {}
     key = request.form.get("cart_key", str(product_id))
     if not key.startswith(f"{product_id}|") and key != str(product_id):
         abort(400)
     cart.pop(key, None)
 
-    if cart:
-        session["cart"] = cart
-    else:
-        session.pop("cart", None)
+    if user:
+        set_user_cart_item(user["id"], key, 0)
 
     return redirect(url_for("cart"))
 
 
 @app.post("/clear")
 def clear_cart():
-    session.pop("cart", None)
+    user = get_current_user()
+    if user:
+        clear_user_cart(user["id"])
     return redirect(url_for("cart"))
 
 
@@ -1438,13 +1420,13 @@ def ecpay_store_map_complete(token):
 @app.post("/checkout")
 @login_required
 def checkout():
-    cart = session.get("cart", {})
+    user = get_current_user()
+    cart = get_user_cart(user["id"])
     if not cart:
         return redirect(url_for("index"))
 
     order_id = None
     try:
-        user = get_current_user()
         payment_method = request.form.get("payment_method", "linepay")
         if payment_method not in ("linepay", "ecpay"):
             flash("payment_method", "checkout_validation")
@@ -1480,11 +1462,6 @@ def checkout():
             shipping_address=shipping_address, recipient_name=recipient_name,
             recipient_phone=recipient_phone,
         )
-        snapshots = session.get("checkout_cart_snapshots", {})
-        if not isinstance(snapshots, dict):
-            snapshots = {}
-        snapshots[str(order_id)] = {str(key): int(quantity) for key, quantity in cart.items()}
-        session["checkout_cart_snapshots"] = snapshots
         session.pop("ecpay_selected_store", None)
         if payment_method == "ecpay":
             merchant_id = os.environ.get("ECPAY_MERCHANT_ID", "").strip()
@@ -1544,10 +1521,6 @@ def checkout():
     except (ValueError, TypeError, RuntimeError) as error:
         if order_id is not None:
             cancel_order_and_restore_stock(order_id)
-            snapshots = session.get("checkout_cart_snapshots", {})
-            if isinstance(snapshots, dict):
-                snapshots.pop(str(order_id), None)
-                session["checkout_cart_snapshots"] = snapshots
         flash(str(error), "warning")
         return redirect(url_for("cart"))
 
