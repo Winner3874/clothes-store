@@ -2,6 +2,7 @@
 import os
 import sqlite3
 import time
+import unicodedata
 from difflib import SequenceMatcher
 from pathlib import Path
 
@@ -601,6 +602,15 @@ def _attach_product_images(conn, product):
     return product
 
 
+def _normalize_search_text(value):
+    """Normalize user input and product text the same way before matching."""
+    normalized = unicodedata.normalize("NFKC", str(value or "")).casefold()
+    return "".join(
+        char for char in normalized
+        if not char.isspace() and not unicodedata.category(char).startswith(("P", "Z"))
+    )
+
+
 def get_all_products(search="", category="", sort_by_search_count=False):
     with get_connection() as conn:
         order_by = (
@@ -619,7 +629,7 @@ def get_all_products(search="", category="", sort_by_search_count=False):
         products = [_attach_product_images(conn, dict(row)) for row in rows]
         if category:
             products = [product for product in products if category in product["category_list"]]
-        query = "".join(search.casefold().split())
+        query = _normalize_search_text(search)
         if query:
             query_pronunciation_parts = lazy_pinyin(query) if lazy_pinyin else []
             query_pronunciation = "".join(query_pronunciation_parts)
@@ -641,7 +651,8 @@ def get_all_products(search="", category="", sort_by_search_count=False):
             has_zhuyin = any(char in zhuyin_parts for char in query)
 
             def closest_window(needle, text):
-                if not needle or not text:
+                # Approximate matches on one or two characters are too noisy.
+                if len(needle) < 3 or not text:
                     return 0.0
                 width = min(len(text), len(needle) + 1)
                 return max((SequenceMatcher(None, needle, text[i:i + width]).ratio()
@@ -694,14 +705,16 @@ def get_all_products(search="", category="", sort_by_search_count=False):
                 fields = [product.get("name", ""), product.get("desc", ""), product.get("category", "")]
                 best = 0.0
                 for field_index, field in enumerate(fields):
-                    text = "".join(field.casefold().split())
+                    text = _normalize_search_text(field)
                     if query in text:
                         score = 1.0 if text.startswith(query) else 0.9
                     else:
                         score = closest_window(query, text)
                     if query_pronunciation and lazy_pinyin:
                         if exact_pronunciation_match(query_pronunciation_parts, text):
-                            score = 1.0
+                            # Exact syllables should rank highly, while the native
+                            # spelling still wins when it matches directly.
+                            score = max(score, 0.96)
                         else:
                             score = max(score, closest_pronunciation_window(
                                 query_pronunciation_parts, lazy_pinyin(text)
